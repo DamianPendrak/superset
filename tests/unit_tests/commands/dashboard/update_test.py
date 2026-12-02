@@ -209,6 +209,34 @@ def test_process_native_filter_diff_only_touches_reports_on_the_updated_dashboar
     report_dao.update.assert_called_once_with(own_report, {"active": False})
 
 
+def test_process_native_filter_diff_ignores_metadata_without_filters(
+    app_context: None,
+) -> None:
+    """Metadata that omits ``native_filter_configuration`` keeps the stored
+    filters, so no report that uses them is deactivated or emailed.
+    """
+    command = UpdateDashboardCommand(
+        1,
+        {"json_metadata": json.dumps({"refresh_frequency": 300})},
+    )
+    model = MagicMock()
+    model.id = 1
+    model.json_metadata = json.dumps(
+        {"native_filter_configuration": [{"id": "NATIVE_FILTER-1"}]}
+    )
+    command._model = model  # noqa: SLF001
+
+    with (
+        patch("superset.commands.dashboard.update.ReportScheduleDAO") as report_dao,
+        patch("superset.commands.dashboard.update.send_email_smtp") as send_email,
+    ):
+        command.process_native_filter_diff()
+
+    report_dao.find_by_native_filter_id.assert_not_called()
+    report_dao.update.assert_not_called()
+    send_email.assert_not_called()
+
+
 def test_run_repairs_a_position_json_with_a_detached_cycle(
     mocker: MockerFixture, app_context: None
 ) -> None:
