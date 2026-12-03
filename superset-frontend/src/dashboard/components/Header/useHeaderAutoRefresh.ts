@@ -295,29 +295,33 @@ export const useHeaderAutoRefresh = ({
         );
         const force = autoRefreshMode !== 'fetch';
 
-        Promise.resolve(
-          executeRefresh(
-            affectedCharts,
-            force,
-            true,
-            intervalMs,
-            {
-              action: LOG_ACTIONS_PERIODIC_RENDER_DASHBOARD,
-              metadata: {
-                interval: intervalMs,
-                chartCount: affectedCharts.length,
-              },
-            },
-            false,
-          ),
+        waitForPendingChartRequests(
+          affectedCharts,
+          PENDING_CHART_REQUESTS_WAIT_CAP_MS,
         )
-          .catch(() => undefined)
-          .then(() =>
-            waitForPendingChartRequests(
+          .then(() => {
+            if (
+              isPeriodicRefreshStoppedRef.current ||
+              refreshSequenceRef.current !== sequenceId
+            ) {
+              return undefined;
+            }
+            return executeRefresh(
               affectedCharts,
-              PENDING_CHART_REQUESTS_WAIT_CAP_MS,
-            ),
-          )
+              force,
+              true,
+              intervalMs,
+              {
+                action: LOG_ACTIONS_PERIODIC_RENDER_DASHBOARD,
+                metadata: {
+                  interval: intervalMs,
+                  chartCount: affectedCharts.length,
+                },
+              },
+              false,
+            );
+          })
+          .catch(() => undefined)
           .finally(() => {
             if (
               isPeriodicRefreshStoppedRef.current ||

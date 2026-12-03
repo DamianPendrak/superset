@@ -27,6 +27,7 @@ import chartReducer from 'src/components/Chart/chartReducer';
 import { ChartState } from 'src/explore/types';
 import {
   ChartThunkDispatch,
+  postChartFormData,
   refreshChart,
 } from 'src/components/Chart/chartAction';
 import * as exploreUtils from 'src/explore/exploreUtils';
@@ -117,8 +118,7 @@ const createDashboardStore = () =>
     applyMiddleware(thunk),
   );
 
-const renderAutoRefresh = () => {
-  const store = createDashboardStore();
+const renderAutoRefresh = (store = createDashboardStore()) => {
   const dispatch = store.dispatch as unknown as ChartThunkDispatch;
   const onRefresh = (chartIds: number[], force: boolean) =>
     Promise.all(
@@ -130,11 +130,11 @@ const renderAutoRefresh = () => {
     <Provider store={store}>{children}</Provider>
   );
   const view = renderHook(
-    () =>
+    ({ refreshFrequency }: { refreshFrequency: number }) =>
       useHeaderAutoRefresh({
         chartIds: [CHART_ID],
         dashboardId: DASHBOARD_ID,
-        refreshFrequency: REFRESH_FREQUENCY_S,
+        refreshFrequency,
         timedRefreshImmuneSlices: [],
         autoRefreshMode: 'force',
         isLoading: false,
@@ -142,7 +142,7 @@ const renderAutoRefresh = () => {
         setRefreshFrequency: jest.fn(),
         logEvent: jest.fn(),
       }),
-    { wrapper },
+    { wrapper, initialProps: { refreshFrequency: REFRESH_FREQUENCY_S } },
   );
   return { store, view };
 };
@@ -181,13 +181,20 @@ afterEach(async () => {
 const mockChartDataRequestsHeldOpen = () => {
   fetchMock.post(
     CHART_DATA_ROUTE,
-    () =>
+    ({ signal }) =>
       new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
         chartDataRequestTimes.push(Date.now());
         chartDataRequests.push({
           resolve: () => resolve(chartDataResponse()),
           reject,
         });
+        signal?.addEventListener('abort', () =>
+          reject(new DOMException('Aborted', 'AbortError')),
+        );
       }),
     { name: CHART_DATA_ROUTE },
   );
@@ -215,12 +222,52 @@ test('the next auto-refresh waits for a chart request that outlived the client t
 
   await advanceTo(85 * SECOND);
   chartDataRequests[0].resolve();
-  await advanceTo(94 * SECOND);
+  await advanceTo(86 * SECOND);
+  expect(chartDataRequestTimes).toEqual([10 * SECOND, 85 * SECOND]);
+
+  view.unmount();
+});
+
+test('the first auto-refresh after load waits for the initial chart request', async () => {
+  mockChartDataRequestsHeldOpen();
+  const store = createDashboardStore();
+  const initialLoad = store.getState().charts[CHART_ID].latestQueryFormData;
+  (store.dispatch as unknown as ChartThunkDispatch)(
+    postChartFormData(
+      initialLoad,
+      false,
+      WEBSERVER_TIMEOUT_S,
+      CHART_ID,
+      DASHBOARD_ID,
+    ),
+  );
+  const { view } = renderAutoRefresh(store);
+
+  await advanceTo(74 * SECOND);
+  expect(chartDataRequestTimes).toEqual([0]);
+
+  chartDataRequests[0].resolve();
+  await advanceTo(75 * SECOND);
+  expect(chartDataRequestTimes).toEqual([0, 74 * SECOND]);
+
+  view.unmount();
+});
+
+test('a refresh frequency change does not start a query while a timed-out request is still open', async () => {
+  mockChartDataRequestsHeldOpen();
+  const { view } = renderAutoRefresh();
+
+  await advanceTo(71 * SECOND);
+  expect(chartDataRequestTimes).toEqual([10 * SECOND]);
+
+  view.rerender({ refreshFrequency: 5 });
+  await advanceTo(84 * SECOND);
   expect(chartDataRequestTimes).toHaveLength(1);
 
-  await advanceTo(96 * SECOND);
-  expect(chartDataRequestTimes).toHaveLength(2);
-  expect(chartDataRequestTimes[1]).toBeGreaterThanOrEqual(95 * SECOND);
+  await advanceTo(85 * SECOND);
+  chartDataRequests[0].resolve();
+  await advanceTo(86 * SECOND);
+  expect(chartDataRequestTimes).toEqual([10 * SECOND, 85 * SECOND]);
 
   view.unmount();
 });
