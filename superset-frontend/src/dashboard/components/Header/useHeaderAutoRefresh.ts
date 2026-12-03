@@ -28,12 +28,18 @@ import { useRealTimeDashboard } from 'src/dashboard/hooks/useRealTimeDashboard';
 import { useAutoRefreshContext } from 'src/dashboard/contexts/AutoRefreshContext';
 import { AutoRefreshStatus } from 'src/dashboard/types/autoRefresh';
 import { RootState } from 'src/dashboard/types';
+import { waitForPendingChartRequests } from 'src/components/Chart/pendingChartRequests';
 
 // Fallback applied only when the backend does not provide the manual stagger
 // value at all (e.g. an older backend that predates the config key, or it is
 // set to None). The value shipped in superset/config.py is 0 (staggering off);
 // this constant is the window used when the config value is null/undefined.
 const DEFAULT_MANUAL_REFRESH_STAGGER_MS = 5000;
+
+// Upper bound on how long the next periodic refresh waits for chart requests
+// that outlived the client timeout, so a request that never settles cannot
+// stop auto-refresh.
+export const PENDING_CHART_REQUESTS_WAIT_CAP_MS = 10 * 60 * 1000;
 
 type RefreshLogEventPayload = {
   action: string;
@@ -306,6 +312,12 @@ export const useHeaderAutoRefresh = ({
           ),
         )
           .catch(() => undefined)
+          .then(() =>
+            waitForPendingChartRequests(
+              affectedCharts,
+              PENDING_CHART_REQUESTS_WAIT_CAP_MS,
+            ),
+          )
           .finally(() => {
             if (
               isPeriodicRefreshStoppedRef.current ||

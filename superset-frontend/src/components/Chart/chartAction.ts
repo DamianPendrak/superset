@@ -53,6 +53,7 @@ import { updateDataMask } from 'src/dataMask/actions';
 import { releaseFilterKeyPublish } from 'src/dashboard/util/sharedFilterStateHold';
 import { AsyncJob, waitForAsyncData } from 'src/middleware/asyncEvent';
 import { getTabId } from 'src/hooks/useTabId';
+import { trackPendingChartRequest } from './pendingChartRequests';
 import {
   resolveAsyncMode,
   selectAsyncModeOverride,
@@ -304,6 +305,9 @@ export interface GetChartDataRequestParams {
   // Client-generated id for this query, echoed into the chart-data payload as
   // `client_id` so the backend can register the query and later cancel it.
   clientId?: string;
+  // Chart key under which a synchronous request is tracked until it settles,
+  // even after the client timeout has failed the chart.
+  pendingRequestKey?: string | number;
   // Opt into asynchronous execution. Only set by callers that handle an HTTP 202
   // task response (via requestChartDataResolved / handleChartDataResponse);
   // direct consumers that read `response.json.result` must leave this false so
@@ -450,6 +454,7 @@ const v1ChartDataRequest = async (
   asyncMode: boolean,
   queryForceNonces?: string[],
   clientId?: string,
+  pendingRequestKey?: string | number,
 ): Promise<ChartDataRequestResponse> => {
   const payload = await buildV1ChartDataPayload({
     formData: formData as QueryFormData,
@@ -497,9 +502,38 @@ const v1ChartDataRequest = async (
     parseMethod,
   };
 
-  return SupersetClient.post(
-    querySettings as Parameters<typeof SupersetClient.post>[0],
-  ) as Promise<ChartDataRequestResponse>;
+  const { timeout } = querySettings;
+  if (asyncMode || pendingRequestKey == null || !timeout) {
+    return SupersetClient.post(
+      querySettings as Parameters<typeof SupersetClient.post>[0],
+    ) as Promise<ChartDataRequestResponse>;
+  }
+
+  // Apply the client timeout here instead of in SupersetClient, so the request
+  // stays reachable after the timeout fires and can be tracked until the server
+  // actually answers. The rejection matches SupersetClient's timeout error.
+  const request = SupersetClient.post({
+    ...querySettings,
+    timeout: 0,
+  } as Parameters<
+    typeof SupersetClient.post
+  >[0]) as Promise<ChartDataRequestResponse>;
+  trackPendingChartRequest(pendingRequestKey, request);
+  return Promise.race([
+    request,
+    new Promise<never>((_, reject) => {
+      setTimeout(
+        () =>
+          // eslint-disable-next-line prefer-promise-reject-errors
+          reject({
+            error: 'Request timed out',
+            statusText: 'timeout',
+            timeout,
+          }),
+        timeout,
+      );
+    }),
+  ]);
 };
 
 export async function getChartDataRequest({
@@ -512,6 +546,7 @@ export async function getChartDataRequest({
   requestParams = {},
   ownState = {},
   clientId,
+  pendingRequestKey,
   enableAsyncMode = false,
 }: GetChartDataRequestParams): Promise<ChartDataRequestResponse> {
   // Keep the async-mode inputs out of the request options: they resolve the
@@ -551,6 +586,7 @@ export async function getChartDataRequest({
     asyncMode,
     queryForceNonces,
     clientId,
+    pendingRequestKey,
   );
 }
 
@@ -892,6 +928,9 @@ export function exploreJSON(
         requestParams,
         ownState,
         clientId,
+        pendingRequestKey: resolveAsyncMode(asyncModeOverride)
+          ? undefined
+          : key,
       },
       controller.signal,
     )

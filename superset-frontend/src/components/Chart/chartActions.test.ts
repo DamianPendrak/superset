@@ -37,6 +37,7 @@ import * as exploreUtils from 'src/explore/exploreUtils';
 import * as actions from 'src/components/Chart/chartAction';
 import * as asyncEvent from 'src/middleware/asyncEvent';
 import { handleChartDataResponse } from 'src/components/Chart/chartAction';
+import { waitForPendingChartRequests } from 'src/components/Chart/pendingChartRequests';
 import * as dataMaskActions from 'src/dataMask/actions';
 
 import configureMockStore from 'redux-mock-store';
@@ -954,4 +955,106 @@ test('exploreJSON aborts a query already running for a chart that turns out to h
   // rather than overwriting the access error.
   expect(pending.signal.aborted).toBe(true);
   expect(dispatchMock.mock.calls[0][0].type).toBe(actions.CHART_UPDATE_FAILED);
+});
+
+const startDashboardChartRequest = (asyncQueries: boolean) => {
+  jest.useFakeTimers();
+  (
+    global as unknown as { featureFlags: Record<string, boolean> }
+  ).featureFlags = { [FeatureFlag.GlobalAsyncQueries]: asyncQueries };
+  let resolveRequest: () => void = () => {};
+  const postSpy = jest.spyOn(SupersetClient, 'post').mockImplementation(
+    () =>
+      new Promise(resolve => {
+        resolveRequest = () =>
+          resolve({
+            response: { status: 200 } as Response,
+            json: { result: [] },
+          } as unknown as Awaited<ReturnType<typeof SupersetClient.post>>);
+      }),
+  );
+  postSpy.mockClear();
+  const dispatchMock = jest.fn();
+  const getState = jest.fn(() => ({
+    charts: {},
+    common: { conf: { SUPERSET_WEBSERVER_TIMEOUT: 60 } },
+  }));
+  const done = actions.exploreJSON(
+    { slice_id: 7, datasource: '1__table', viz_type: 'table' } as QueryFormData,
+    true,
+    undefined,
+    7,
+    100,
+  )(
+    dispatchMock as unknown as actions.ChartThunkDispatch,
+    getState as unknown as () => actions.RootState,
+    undefined,
+  );
+  return {
+    postSpy,
+    dispatchMock,
+    done,
+    resolveRequest: () => resolveRequest(),
+  };
+};
+
+const hasPendingRequest = async (key: number): Promise<boolean> => {
+  let settled = false;
+  waitForPendingChartRequests([key], 60 * 60 * 1000).then(() => {
+    settled = true;
+  });
+  await jest.advanceTimersByTimeAsync(0);
+  return !settled;
+};
+
+test('exploreJSON keeps a synchronous request tracked after the client timeout fails the chart', async () => {
+  let restorePost = () => {};
+  await runChartActionTest(async () => {
+    try {
+      const { postSpy, dispatchMock, done, resolveRequest } =
+        startDashboardChartRequest(false);
+      restorePost = () => postSpy.mockRestore();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(postSpy).toHaveBeenCalledTimes(1);
+      expect(postSpy.mock.calls[0][0]).toMatchObject({ timeout: 0 });
+
+      await jest.advanceTimersByTimeAsync(60 * 1000);
+      await done;
+      const failed = dispatchMock.mock.calls
+        .map(([action]) => action)
+        .find(action => action?.type === actions.CHART_UPDATE_FAILED);
+      expect(failed.queriesResponse[0]).toMatchObject({
+        statusText: 'timeout',
+        timeout: 60 * 1000,
+      });
+      expect(await hasPendingRequest(7)).toBe(true);
+
+      resolveRequest();
+      expect(await hasPendingRequest(7)).toBe(false);
+    } finally {
+      restorePost();
+      jest.useRealTimers();
+    }
+  });
+});
+
+test('exploreJSON leaves the async query request path unchanged', async () => {
+  let restorePost = () => {};
+  await runChartActionTest(async () => {
+    try {
+      const { postSpy, done, resolveRequest } =
+        startDashboardChartRequest(true);
+      restorePost = () => postSpy.mockRestore();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(postSpy).toHaveBeenCalledTimes(1);
+      expect(postSpy.mock.calls[0][0]).toMatchObject({ timeout: 60 * 1000 });
+      expect(await hasPendingRequest(7)).toBe(false);
+
+      resolveRequest();
+      await done;
+    } finally {
+      restorePost();
+      jest.useRealTimers();
+    }
+  });
 });
