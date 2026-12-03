@@ -37,7 +37,7 @@ import * as exploreUtils from 'src/explore/exploreUtils';
 import * as actions from 'src/components/Chart/chartAction';
 import * as asyncEvent from 'src/middleware/asyncEvent';
 import { handleChartDataResponse } from 'src/components/Chart/chartAction';
-import { waitForPendingChartRequests } from 'src/components/Chart/pendingChartRequests';
+import { hasPendingChartRequest } from 'src/components/Chart/pendingChartRequests';
 import * as dataMaskActions from 'src/dataMask/actions';
 
 import configureMockStore from 'redux-mock-store';
@@ -999,12 +999,8 @@ const startDashboardChartRequest = (asyncQueries: boolean) => {
 };
 
 const hasPendingRequest = async (key: number): Promise<boolean> => {
-  let settled = false;
-  waitForPendingChartRequests([key], 60 * 60 * 1000).then(() => {
-    settled = true;
-  });
   await jest.advanceTimersByTimeAsync(0);
-  return !settled;
+  return hasPendingChartRequest(key);
 };
 
 test('exploreJSON keeps a synchronous request tracked after the client timeout fails the chart', async () => {

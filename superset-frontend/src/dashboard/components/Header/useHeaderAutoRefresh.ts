@@ -28,18 +28,13 @@ import { useRealTimeDashboard } from 'src/dashboard/hooks/useRealTimeDashboard';
 import { useAutoRefreshContext } from 'src/dashboard/contexts/AutoRefreshContext';
 import { AutoRefreshStatus } from 'src/dashboard/types/autoRefresh';
 import { RootState } from 'src/dashboard/types';
-import { waitForPendingChartRequests } from 'src/components/Chart/pendingChartRequests';
+import { hasPendingChartRequest } from 'src/components/Chart/pendingChartRequests';
 
 // Fallback applied only when the backend does not provide the manual stagger
 // value at all (e.g. an older backend that predates the config key, or it is
 // set to None). The value shipped in superset/config.py is 0 (staggering off);
 // this constant is the window used when the config value is null/undefined.
 const DEFAULT_MANUAL_REFRESH_STAGGER_MS = 5000;
-
-// Upper bound on how long the next periodic refresh waits for chart requests
-// that outlived the client timeout, so a request that never settles cannot
-// stop auto-refresh.
-export const PENDING_CHART_REQUESTS_WAIT_CAP_MS = 10 * 60 * 1000;
 
 type RefreshLogEventPayload = {
   action: string;
@@ -262,6 +257,19 @@ export const useHeaderAutoRefresh = ({
     ],
   );
 
+  // Charts with a request still open (e.g. one that outlived the client
+  // timeout) are left out of automatic refreshes until that request settles,
+  // so their query is not started again while the previous one still runs.
+  const getAutoRefreshCharts = useCallback(
+    () =>
+      chartIds.filter(
+        chartId =>
+          timedRefreshImmuneSlices.indexOf(chartId) === -1 &&
+          !hasPendingChartRequest(chartId),
+      ),
+    [chartIds, timedRefreshImmuneSlices],
+  );
+
   const stopPeriodicRender = useCallback(() => {
     if (refreshTimerRef.current !== null) {
       clearTimeout(refreshTimerRef.current);
@@ -290,37 +298,25 @@ export const useHeaderAutoRefresh = ({
           return;
         }
 
-        const affectedCharts = chartIds.filter(
-          chartId => timedRefreshImmuneSlices.indexOf(chartId) === -1,
-        );
+        const affectedCharts = getAutoRefreshCharts();
         const force = autoRefreshMode !== 'fetch';
 
-        waitForPendingChartRequests(
-          affectedCharts,
-          PENDING_CHART_REQUESTS_WAIT_CAP_MS,
-        )
-          .then(() => {
-            if (
-              isPeriodicRefreshStoppedRef.current ||
-              refreshSequenceRef.current !== sequenceId
-            ) {
-              return undefined;
-            }
-            return executeRefresh(
-              affectedCharts,
-              force,
-              true,
-              intervalMs,
-              {
-                action: LOG_ACTIONS_PERIODIC_RENDER_DASHBOARD,
-                metadata: {
-                  interval: intervalMs,
-                  chartCount: affectedCharts.length,
-                },
+        Promise.resolve(
+          executeRefresh(
+            affectedCharts,
+            force,
+            true,
+            intervalMs,
+            {
+              action: LOG_ACTIONS_PERIODIC_RENDER_DASHBOARD,
+              metadata: {
+                interval: intervalMs,
+                chartCount: affectedCharts.length,
               },
-              false,
-            );
-          })
+            },
+            false,
+          ),
+        )
           .catch(() => undefined)
           .finally(() => {
             if (
@@ -338,13 +334,7 @@ export const useHeaderAutoRefresh = ({
 
       refreshTimerRef.current = setTimeout(runPeriodicRefresh, intervalMs);
     },
-    [
-      autoRefreshMode,
-      chartIds,
-      executeRefresh,
-      stopPeriodicRender,
-      timedRefreshImmuneSlices,
-    ],
+    [autoRefreshMode, executeRefresh, getAutoRefreshCharts, stopPeriodicRender],
   );
 
   useEffect(() => {
@@ -377,20 +367,19 @@ export const useHeaderAutoRefresh = ({
     if (isPaused) {
       setPaused(false);
       setPausedByTab(false);
-      const affectedCharts = chartIds.filter(
-        chartId => timedRefreshImmuneSlices.indexOf(chartId) === -1,
+      executeRefresh(getAutoRefreshCharts(), true, true, 0, null, true).finally(
+        () => {
+          startPeriodicRender(refreshFrequency * 1000);
+        },
       );
-      executeRefresh(affectedCharts, true, true, 0, null, true).finally(() => {
-        startPeriodicRender(refreshFrequency * 1000);
-      });
     } else {
       setPaused(true);
       setStatus(AutoRefreshStatus.Paused);
       stopPeriodicRender();
     }
   }, [
-    chartIds,
     executeRefresh,
+    getAutoRefreshCharts,
     isPaused,
     refreshFrequency,
     setPaused,
@@ -398,7 +387,6 @@ export const useHeaderAutoRefresh = ({
     setStatus,
     startPeriodicRender,
     stopPeriodicRender,
-    timedRefreshImmuneSlices,
   ]);
 
   const handleTabVisibilityRefresh = useCallback(() => {
@@ -408,11 +396,8 @@ export const useHeaderAutoRefresh = ({
     if (isLoading) {
       return Promise.resolve();
     }
-    const affectedCharts = chartIds.filter(
-      chartId => timedRefreshImmuneSlices.indexOf(chartId) === -1,
-    );
-    return executeRefresh(affectedCharts, true, true, 0, null, true);
-  }, [chartIds, executeRefresh, isLoading, timedRefreshImmuneSlices]);
+    return executeRefresh(getAutoRefreshCharts(), true, true, 0, null, true);
+  }, [executeRefresh, getAutoRefreshCharts, isLoading]);
 
   const handleRestartTimer = useCallback(() => {
     startPeriodicRender(refreshFrequency * 1000);

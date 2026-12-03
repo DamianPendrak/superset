@@ -18,49 +18,47 @@
  */
 
 /**
+ * How long a tracked request counts as open after it started, so a request
+ * that never settles cannot keep its chart out of automatic refreshes.
+ */
+export const PENDING_CHART_REQUEST_EXPIRY_MS = 10 * 60 * 1000;
+
+type PendingChartRequest = { startedAt: number };
+
+/**
  * Synchronous chart-data requests keyed by chart, kept until the HTTP request
  * itself settles. A request that outlives the client timeout fails the chart,
  * but its query is still running on the server until the response arrives, so
- * the dashboard auto-refresh waits for it before starting the next cycle.
+ * automatic dashboard refreshes skip that chart until then.
  */
-const pendingChartRequests = new Map<string | number, Promise<void>>();
+const pendingChartRequests = new Map<string | number, PendingChartRequest>();
 
 export function trackPendingChartRequest(
   key: string | number,
   request: Promise<unknown>,
 ): void {
-  const settled = request.then(
-    () => undefined,
-    () => undefined,
-  );
-  pendingChartRequests.set(key, settled);
-  settled.then(() => {
-    if (pendingChartRequests.get(key) === settled) {
+  const entry: PendingChartRequest = { startedAt: Date.now() };
+  pendingChartRequests.set(key, entry);
+  const clear = () => {
+    if (pendingChartRequests.get(key) === entry) {
       pendingChartRequests.delete(key);
     }
-  });
+  };
+  request.then(clear, clear);
 }
 
 /**
- * Resolves once every tracked request of the given charts has settled, or
- * after `capMs`, whichever comes first.
+ * Whether the chart has a tracked request that has neither settled nor
+ * expired.
  */
-export function waitForPendingChartRequests(
-  keys: (string | number)[],
-  capMs: number,
-): Promise<void> {
-  const pending = keys.flatMap(key => {
-    const request = pendingChartRequests.get(key);
-    return request ? [request] : [];
-  });
-  if (pending.length === 0) {
-    return Promise.resolve();
+export function hasPendingChartRequest(key: string | number): boolean {
+  const entry = pendingChartRequests.get(key);
+  if (!entry) {
+    return false;
   }
-  return new Promise(resolve => {
-    const capTimer = setTimeout(resolve, capMs);
-    Promise.all(pending).then(() => {
-      clearTimeout(capTimer);
-      resolve();
-    });
-  });
+  if (Date.now() - entry.startedAt >= PENDING_CHART_REQUEST_EXPIRY_MS) {
+    pendingChartRequests.delete(key);
+    return false;
+  }
+  return true;
 }

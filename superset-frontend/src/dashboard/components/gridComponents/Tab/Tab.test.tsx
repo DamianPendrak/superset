@@ -28,6 +28,7 @@ import DashboardComponent from 'src/dashboard/containers/DashboardComponent';
 import { EditableTitle } from '@superset-ui/core/components';
 import { setEditMode, onRefresh } from 'src/dashboard/actions/dashboardState';
 import * as getBootstrapData from 'src/utils/getBootstrapData';
+import { trackPendingChartRequest } from 'src/components/Chart/pendingChartRequests';
 
 import type { FC } from 'react';
 import ActualTab from './Tab';
@@ -791,4 +792,50 @@ test('Should use isLazyLoad flag for tab refreshes', async () => {
     false, // skipFiltersRefresh
     true, // isLazyLoad should be true to prevent infinite loops
   );
+});
+
+test('Should not refresh a chart with an open request when its tab becomes active', async () => {
+  jest.clearAllMocks();
+  const getChartIdsFromComponent = require('src/dashboard/util/getChartIdsFromComponent');
+  getChartIdsFromComponent.mockReset();
+  getChartIdsFromComponent.mockReturnValue([501, 502]);
+  let settleRequest = () => {};
+  trackPendingChartRequest(
+    501,
+    new Promise<void>(resolve => {
+      settleRequest = resolve;
+    }),
+  );
+
+  const props = createProps();
+  props.renderType = 'RENDER_TAB_CONTENT';
+  props.isComponentVisible = true;
+
+  render(<Tab {...props} />, {
+    useRedux: true,
+    useDnd: true,
+    initialState: {
+      dashboardState: {
+        lastRefreshTime: Date.now() - 1000,
+        tabActivationTimes: {
+          'TAB-YT6eNksV-': Date.now() - 5000,
+        },
+      },
+      dashboardInfo: {
+        id: 42,
+        dash_edit_perm: true,
+      },
+    },
+  });
+
+  await waitFor(
+    () => {
+      expect(onRefresh).toHaveBeenCalled();
+    },
+    { timeout: 500 },
+  );
+  expect(onRefresh).toHaveBeenCalledTimes(1);
+  expect(onRefresh).toHaveBeenCalledWith([502], true, 0, 42, false, true);
+
+  settleRequest();
 });

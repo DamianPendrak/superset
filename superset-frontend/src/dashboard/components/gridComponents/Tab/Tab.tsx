@@ -41,6 +41,7 @@ import {
   useIsAutoRefreshing,
   useIsRefreshInFlight,
 } from 'src/dashboard/contexts/AutoRefreshContext';
+import { hasPendingChartRequest } from 'src/components/Chart/pendingChartRequests';
 import {
   DragDroppable,
   Droppable,
@@ -194,7 +195,10 @@ const Tab = (props: TabProps): ReactElement => {
         if (handledRefreshRef.current !== refreshKey) {
           handledRefreshRef.current = refreshKey;
 
-          const chartIds = getChartIdsFromComponent(props.id, dashboardLayout);
+          const chartIds = getChartIdsFromComponent(
+            props.id,
+            dashboardLayout,
+          ).filter(chartId => !hasPendingChartRequest(chartId));
           if (chartIds.length > 0) {
             if (isAutoRefreshing || isRefreshInFlight) {
               return;
