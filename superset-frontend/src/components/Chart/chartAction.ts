@@ -495,6 +495,9 @@ const v1ChartDataRequest = async (
     headers: { 'Content-Type': 'application/json' },
     body,
     parseMethod,
+    // A gateway error on chart data usually means the query is still running
+    // in the database, so retrying would start another copy of it.
+    fetchRetryOptions: { retries: 0 },
   };
 
   return SupersetClient.post(
