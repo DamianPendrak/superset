@@ -23,6 +23,8 @@ import {
   FeatureFlag,
   isDefined,
   SupersetClient,
+  parseResponse,
+  ParseMethod,
   isFeatureEnabled,
   getClientErrorObject,
   QueryFormData,
@@ -511,18 +513,20 @@ const v1ChartDataRequest = async (
 
   // Apply the client timeout here instead of in SupersetClient, so the request
   // stays reachable after the timeout fires and can be tracked until the server
-  // actually answers. The rejection matches SupersetClient's timeout error.
-  const request = SupersetClient.post({
+  // actually answers. As in SupersetClient, the timeout covers only the wait
+  // for the response, not reading and parsing its body, and the rejection
+  // matches SupersetClient's timeout error.
+  const responseRequest = SupersetClient.post({
     ...querySettings,
     timeout: 0,
-  } as Parameters<
-    typeof SupersetClient.post
-  >[0]) as Promise<ChartDataRequestResponse>;
-  trackPendingChartRequest(pendingRequestKey, request);
-  return Promise.race([
-    request,
+    parseMethod: 'raw',
+  } as Parameters<typeof SupersetClient.post>[0]) as Promise<Response>;
+  trackPendingChartRequest(pendingRequestKey, responseRequest);
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  const response = await Promise.race([
+    responseRequest,
     new Promise<never>((_, reject) => {
-      setTimeout(
+      timeoutTimer = setTimeout(
         () =>
           // eslint-disable-next-line prefer-promise-reject-errors
           reject({
@@ -533,7 +537,11 @@ const v1ChartDataRequest = async (
         timeout,
       );
     }),
-  ]);
+  ]).finally(() => clearTimeout(timeoutTimer));
+  return parseResponse(
+    Promise.resolve(response),
+    parseMethod as ParseMethod,
+  ) as Promise<ChartDataRequestResponse>;
 };
 
 export async function getChartDataRequest({

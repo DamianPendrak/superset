@@ -1034,6 +1034,112 @@ test('exploreJSON keeps a synchronous request tracked after the client timeout f
   });
 });
 
+const startSyncChartRequest = ({
+  responseAfterMs,
+  bodyAfterMs,
+}: {
+  responseAfterMs: number;
+  bodyAfterMs: number;
+}) => {
+  jest.useFakeTimers();
+  (
+    global as unknown as { featureFlags: Record<string, boolean> }
+  ).featureFlags = { [FeatureFlag.GlobalAsyncQueries]: false };
+  const json = { result: [{ data: [{ value: 1 }], rowcount: 1 }] };
+  // Like SupersetClient: the response arrives first, then its body is read.
+  // With parseMethod 'raw' the caller gets the Response and reads the body.
+  const postSpy = jest.spyOn(SupersetClient, 'post').mockImplementation(
+    ({ parseMethod }) =>
+      new Promise<Response>(resolve => {
+        setTimeout(
+          () =>
+            resolve({
+              ok: true,
+              status: 200,
+              text: () =>
+                new Promise(resolveBody => {
+                  setTimeout(
+                    () => resolveBody(JSON.stringify(json)),
+                    bodyAfterMs,
+                  );
+                }),
+            } as Response),
+          responseAfterMs,
+        );
+      }).then(response =>
+        parseMethod === 'raw'
+          ? response
+          : response
+              .text()
+              .then(text => ({ response, json: JSON.parse(text) })),
+      ) as ReturnType<typeof SupersetClient.post>,
+  );
+  const dispatchMock = jest.fn();
+  const getState = jest.fn(() => ({
+    charts: {},
+    common: { conf: { SUPERSET_WEBSERVER_TIMEOUT: 60 } },
+  }));
+  const done = actions.exploreJSON(
+    { slice_id: 8, datasource: '1__table', viz_type: 'table' } as QueryFormData,
+    true,
+    undefined,
+    8,
+    100,
+  )(
+    dispatchMock as unknown as actions.ChartThunkDispatch,
+    getState as unknown as () => actions.RootState,
+    undefined,
+  );
+  const dispatchedTypes = () =>
+    dispatchMock.mock.calls.map(([action]) => action?.type);
+  return { postSpy, done, dispatchedTypes };
+};
+
+test('exploreJSON renders a synchronous response that arrives before the client timeout even if its body is read after it', async () => {
+  let restorePost = () => {};
+  await runChartActionTest(async () => {
+    try {
+      const { postSpy, done, dispatchedTypes } = startSyncChartRequest({
+        responseAfterMs: 57 * 1000,
+        bodyAfterMs: 5 * 1000,
+      });
+      restorePost = () => postSpy.mockRestore();
+
+      await jest.advanceTimersByTimeAsync(63 * 1000);
+      await done;
+
+      expect(dispatchedTypes()).toContain(actions.CHART_UPDATE_SUCCEEDED);
+      expect(dispatchedTypes()).not.toContain(actions.CHART_UPDATE_FAILED);
+      expect(hasPendingChartRequest(8)).toBe(false);
+    } finally {
+      restorePost();
+      jest.useRealTimers();
+    }
+  });
+});
+
+test('exploreJSON leaves no client timeout timer behind after a fast synchronous response', async () => {
+  let restorePost = () => {};
+  await runChartActionTest(async () => {
+    try {
+      const { postSpy, done, dispatchedTypes } = startSyncChartRequest({
+        responseAfterMs: 100,
+        bodyAfterMs: 0,
+      });
+      restorePost = () => postSpy.mockRestore();
+
+      await jest.advanceTimersByTimeAsync(200);
+      await done;
+
+      expect(dispatchedTypes()).toContain(actions.CHART_UPDATE_SUCCEEDED);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      restorePost();
+      jest.useRealTimers();
+    }
+  });
+});
+
 test('exploreJSON leaves the async query request path unchanged', async () => {
   let restorePost = () => {};
   await runChartActionTest(async () => {
