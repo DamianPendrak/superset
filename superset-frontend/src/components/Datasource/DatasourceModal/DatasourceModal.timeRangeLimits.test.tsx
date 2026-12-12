@@ -28,6 +28,7 @@ import {
   defaultStore as store,
 } from 'spec/helpers/testing-library';
 import fetchMock, { type RouteResponse } from 'fetch-mock';
+import rison from 'rison';
 import {
   FeatureFlag,
   isFeatureEnabled,
@@ -136,7 +137,13 @@ const DEMO_GLOBAL = limits(weeks(12), { quantity: 12, time_grain: 'P1M' });
 const limitsResponse = ({
   dataset = limits(),
   global = DEMO_GLOBAL,
-  needsReview = [] as { rule: string; reason: string }[],
+  needsReview = [] as {
+    rule: string;
+    reason: string;
+    global_applies?: boolean;
+    global_label?: string;
+    level_label?: string;
+  }[],
   grains = GRAINS,
   labels = undefined as Record<string, string> | undefined,
 } = {}) => ({
@@ -164,6 +171,31 @@ const unavailable = (extra: Record<string, unknown>) => ({
     ],
   },
 });
+
+const LONGER_THAN_ADMIN = "Can't be longer than the admin limit (12 weeks)";
+
+/** The policy a save check request proposes. */
+const proposedPolicy = (url: string) =>
+  rison.decode<{ policy: ReturnType<typeof limits> | null }>(
+    new URL(url, 'http://localhost').searchParams.get('q') ?? '()',
+  ).policy;
+
+/**
+ * The save check as the server answers it under the demo global's 12 weeks
+ * span: a longer weekly span gets its field error and nothing else, any other
+ * policy no refusals.
+ */
+const overTwelveWeeks = ({ url }: { url: string }) => {
+  const span = proposedPolicy(url)?.max_span;
+  return span?.time_grain === 'P1W' && span.quantity > 12
+    ? {
+        result: {
+          ...NO_REFUSALS.result,
+          field_errors: { 'max_span.quantity': LONGER_THAN_ADMIN },
+        },
+      }
+    : NO_REFUSALS;
+};
 
 const deferred = () => {
   let settle: (response: RouteResponse) => void = () => {};
@@ -571,7 +603,10 @@ test('global load failure keeps other edits', async () => {
 
 test('invalid section disables Save with a tooltip', async () => {
   limitsOn();
-  setup({ get: limitsResponse({ dataset: limits(weeks(12)) }) });
+  setup({
+    get: limitsResponse({ dataset: limits(weeks(12)) }),
+    check: overTwelveWeeks,
+  });
   await openSettings();
   await rowsReady();
   expect(spanQuantity()).toBeVisible();
@@ -934,7 +969,15 @@ test("stale value doesn't block other edits", async () => {
     get: limitsResponse({
       global: limits({ quantity: 30, time_grain: 'P1D' }),
       dataset: limits({ quantity: 2, time_grain: 'P1M' }),
-      needsReview: [{ rule: 'max_span', reason: 'LOOSER_THAN_GLOBAL' }],
+      needsReview: [
+        {
+          rule: 'max_span',
+          reason: 'LOOSER_THAN_GLOBAL',
+          global_applies: true,
+          global_label: '30 days',
+          level_label: '2 months',
+        },
+      ],
     }),
   });
   await openSettings();

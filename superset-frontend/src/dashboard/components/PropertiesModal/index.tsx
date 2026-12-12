@@ -1169,12 +1169,13 @@ const PropertiesModal = ({
                       <TimeRangeLimitsSection
                         level="dashboard"
                         global={timeRangeLimits.global}
+                        globalLabels={timeRangeLimits.globalLabels}
+                        effectiveLabels={timeRangeLimits.effectiveLabels}
                         value={timeRangeLimits.value}
                         stored={timeRangeLimits.stored}
                         needsReview={timeRangeLimits.needsReview}
                         eligibleTimeGrains={timeRangeLimits.eligibleTimeGrains}
                         timeGrainLabels={timeRangeLimits.timeGrainLabels}
-                        datasets={timeRangeLimits.datasets}
                         errors={timeRangeLimits.errors}
                         state={timeRangeLimits.state}
                         pending={timeRangeLimits.pending}

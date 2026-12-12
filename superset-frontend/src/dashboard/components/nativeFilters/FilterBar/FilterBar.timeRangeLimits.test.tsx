@@ -26,6 +26,13 @@ import {
   within,
 } from 'spec/helpers/testing-library';
 import reducerIndex from 'spec/helpers/reducerIndex';
+import {
+  mockTimeRangeCheck,
+  serverLimit,
+  serverLimits,
+  spanFailure,
+  unboundedFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
 import rison from 'rison';
 import { removeChart } from 'src/components/Chart/chartAction';
 import { stateWithoutNativeFilters } from 'spec/fixtures/mockStore';
@@ -143,6 +150,24 @@ const LIMITS_SPAN_90 = {
   ...LIMITS_UNSET,
   max_span: { quantity: 90, time_grain: 'P1D' },
 };
+const SPAN_90_LIMIT = serverLimit(90, 'P1D', '90 days', 'dashboard');
+const SPAN_90_CONSTRAINT = {
+  source: 'dashboard' as const,
+  quantity: 90,
+  time_grain: 'P1D',
+  count: 1,
+  unit: 'day' as const,
+  subDay: false,
+  label: '90 days',
+};
+const SPAN_90_MESSAGE =
+  "Range can't be longer than 90 days. This one is 122 days.";
+const SPAN_90_TEXT = {
+  span: { limit: SPAN_90_LIMIT, start: '2026-08-01T00:00:00' },
+  parts: 'up to 90 days',
+  line: 'Limit on this dashboard: up to 90 days.',
+  dashboardLine: 'Limit on this dashboard: up to 90 days',
+};
 const TIME_SERVER: Record<string, [string, string]> = {
   'today : now': ['2026-10-30T00:00:00', '2026-10-30T12:00:00'],
   'Last year': ['2025-10-30T00:00:00', '2026-10-30T00:00:00'],
@@ -231,6 +256,24 @@ function setupLimits() {
     },
     { name: 'time-range' },
   );
+  // The server's verdict under the dashboard's 90 day span.
+  fetchMock.removeRoute('time-range-check');
+  mockTimeRangeCheck(
+    timeRange => {
+      const [since, until] = TIME_SERVER[timeRange] ?? ['', ''];
+      return {
+        since: since || null,
+        until: until || null,
+        failures: !since
+          ? [unboundedFailure()]
+          : timeRange === 'Last year'
+            ? [spanFailure(SPAN_90_LIMIT, '365 days')]
+            : [],
+        ...SPAN_90_TEXT,
+      };
+    },
+    { limits: serverLimits({ maxSpan: [SPAN_90_LIMIT], ...SPAN_90_TEXT }) },
+  );
   fetchMock.removeRoute('filter-state');
   fetchMock.post(
     'glob:*/api/v1/dashboard/1/filter_state*',
@@ -244,6 +287,7 @@ function teardownLimits() {
   window.featureFlags = {};
   getExtensionsRegistry().set('filter.dateFilterControl', undefined);
   fetchMock.removeRoute('time-range');
+  fetchMock.removeRoute('time-range-check');
   fetchMock.removeRoute('filter-state');
 }
 
@@ -303,12 +347,10 @@ test('limits on: a Time Range value the chart check marked shows the error and l
                 reason: 'MAX_SPAN_EXCEEDED',
                 rule: 'max_span',
                 field: 'range',
-                limit: {
-                  source: 'dashboard',
-                  quantity: 90,
-                  time_grain: 'P1D',
-                },
-                message: "Range can't be longer than 90 days.",
+                limit: SPAN_90_CONSTRAINT,
+                message: SPAN_90_MESSAGE,
+                plainMessage: SPAN_90_MESSAGE,
+                length: '122 days',
                 range: {
                   since: '2026-06-30T00:00:00',
                   until: '2026-10-30T00:00:00',
@@ -358,12 +400,10 @@ test('limits on: removing a held chart unlocks Apply filters', async () => {
                 reason: 'MAX_SPAN_EXCEEDED',
                 rule: 'max_span',
                 field: 'range',
-                limit: {
-                  source: 'dashboard',
-                  quantity: 90,
-                  time_grain: 'P1D',
-                },
-                message: "Range can't be longer than 90 days.",
+                limit: SPAN_90_CONSTRAINT,
+                message: SPAN_90_MESSAGE,
+                plainMessage: SPAN_90_MESSAGE,
+                length: '122 days',
                 range: {
                   since: '2026-06-30T00:00:00',
                   until: '2026-10-30T00:00:00',

@@ -27,6 +27,12 @@ import {
   waitFor,
   userEvent,
 } from 'spec/helpers/testing-library';
+import {
+  mockTimeRangeCheck,
+  serverLimit,
+  serverLimits,
+  spanFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
 import reducerIndex from 'spec/helpers/reducerIndex';
 import type { RootState } from 'src/dashboard/types';
 import {
@@ -77,6 +83,13 @@ const PAYLOAD = {
   dashboard: SPAN_90,
   datasets: [],
   timezone: 'UTC',
+};
+const SPAN_90_LIMIT = serverLimit(90, 'P1D', '90 days', 'dashboard');
+const SPAN_90_TEXT = {
+  span: { limit: SPAN_90_LIMIT, start: '2026-08-01T00:00:00' },
+  parts: 'up to 90 days',
+  line: 'Limit on this dashboard: up to 90 days.',
+  dashboardLine: 'Limit on this dashboard: up to 90 days',
 };
 const GRANULARITY_RANGE: ChartRange = {
   since: '2026-06-30T00:00:00',
@@ -161,6 +174,22 @@ beforeEach(() => {
       }),
     };
   });
+  // The server's verdict under the dashboard's 90 day span.
+  mockTimeRangeCheck(
+    timeRange => {
+      const [since, until] = SERVER[timeRange] ?? ['', ''];
+      return {
+        since,
+        until,
+        failures:
+          timeRange === 'Last year'
+            ? [spanFailure(SPAN_90_LIMIT, '365 days')]
+            : [],
+        ...SPAN_90_TEXT,
+      };
+    },
+    { limits: serverLimits({ maxSpan: [SPAN_90_LIMIT], ...SPAN_90_TEXT }) },
+  );
 });
 afterEach(() => {
   window.featureFlags = {};
@@ -264,8 +293,20 @@ test('a chart check marks the applied value; picking another value clears it', a
               reason: 'MAX_SPAN_EXCEEDED',
               rule: 'max_span',
               field: 'range',
-              limit: { source: 'dashboard', quantity: 90, time_grain: 'P1D' },
-              message: "Range can't be longer than 90 days.",
+              limit: {
+                source: 'dashboard',
+                quantity: 90,
+                time_grain: 'P1D',
+                count: 1,
+                unit: 'day',
+                subDay: false,
+                label: '90 days',
+              },
+              message:
+                "Range can't be longer than 90 days. This one is 122 days.",
+              plainMessage:
+                "Range can't be longer than 90 days. This one is 122 days.",
+              length: '122 days',
               range: GRANULARITY_RANGE,
             },
           ],

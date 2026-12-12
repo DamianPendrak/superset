@@ -30,7 +30,6 @@ import { isEmpty, omit } from 'lodash-es';
 import { Dispatch } from 'redux';
 import { triggerQuery } from 'src/components/Chart/chartAction';
 import {
-  allFailures,
   ChartRangeFailure,
   ChartRangeSource,
   Constraint,
@@ -39,8 +38,6 @@ import {
   exploreLimitLevels,
   hasLimits,
   LIMIT_REQUEST_OPTIONS,
-  NO_LIMITS,
-  parseServerDate,
 } from 'src/utils/timeRangeLimits';
 
 /** `time_range_limits` of `GET /api/v1/explore/`. */
@@ -93,7 +90,11 @@ export type ExploreTimeRangeCheck = {
   optionReasons: Record<string, Record<string, string>>;
   // The chart's earliest allowed start, with its date as the server sent it;
   // the time comparison's custom date greys the days before it.
-  earliestStart?: { value: string; limit: Constraint } | null;
+  earliestStart?: {
+    value: string;
+    limit: Constraint;
+    dayReason: string;
+  } | null;
 };
 
 /** The run a guard held back: the page-open run, or `onQuery`. */
@@ -282,17 +283,9 @@ const failureMessage = (failure: ChartRangeFailure) => {
   if (failure.reason !== 'UNBOUNDED_RANGE') {
     return describeFailure(failure);
   }
-  // The judge words an open range for the dashboard screen when the dashboard
-  // limit applies; Explore keeps the picker's own text.
-  const [unbounded] = allFailures(
-    {
-      since: parseServerDate(failure.range.since),
-      until: parseServerDate(failure.range.until),
-    },
-    NO_LIMITS,
-    { timeOffset: failure.range.time_offset ?? undefined },
-  );
-  return unbounded ? describeFailure(unbounded) : describeFailure(failure);
+  // The server words an open range for the dashboard screen when the
+  // dashboard limit applies; Explore keeps the picker's own text.
+  return failure.plainMessage;
 };
 
 /**

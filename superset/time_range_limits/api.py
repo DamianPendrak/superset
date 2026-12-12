@@ -21,7 +21,7 @@ import logging
 from datetime import datetime
 from typing import Any, TYPE_CHECKING
 
-from flask import g, request, Response
+from flask import current_app, g, request, Response
 from flask_appbuilder.api import expose, protect, safe
 from flask_babel import gettext as _
 from marshmallow import ValidationError
@@ -29,6 +29,10 @@ from werkzeug.exceptions import HTTPException
 
 from superset import security_manager
 from superset.charts.schemas import ChartDataQueryContextSchema
+from superset.commands.chart.exceptions import (
+    TimeRangeAmbiguousError,
+    TimeRangeParseFailError,
+)
 from superset.commands.exceptions import CommandException, CommandInvalidError
 from superset.daos.exceptions import DatasourceNotFound
 from superset.errors import ErrorLevel, SupersetError, SupersetErrorType
@@ -44,12 +48,23 @@ from superset.time_range_limits.enforcement import (
     RequestRanges,
     SourcedRange,
 )
+from superset.time_range_limits.judge import (
+    bound_payload,
+    judge_range,
+    LevelsInvalidError,
+    limit_text,
+    limits_payload,
+    parse_levels,
+    resolve_levels,
+)
 from superset.time_range_limits.notice import acknowledge_editor_notice
 from superset.time_range_limits.policy import (
     FEATURE_FLAG,
+    get_effective_time_range_limits,
     global_limits_payload,
     midnight,
     server_timezone,
+    TimeRangeLimitsInvalidError,
     TimeRangeLimitsUnavailableError,
     unavailable_error,
     without_stored_value,
@@ -57,9 +72,12 @@ from superset.time_range_limits.policy import (
 from superset.time_range_limits.schemas import (
     ChartRangesRequestSchema,
     ChartRangesResponseSchema,
+    TimeRangeCheckRequestSchema,
+    TimeRangeCheckResponseSchema,
     TimeRangeLimitsResponseSchema,
 )
 from superset.utils.core import DatasourceType, error_msg_from_exception, get_user_id
+from superset.utils.date_parser import get_since_until
 from superset.utils.error_sanitization import sanitize_superset_errors
 from superset.views.base_api import (
     BaseSupersetApi,
@@ -225,11 +243,73 @@ def _error_answer(key: Any, status: int, body: dict[str, Any]) -> dict[str, Any]
     return {"key": key, "status": "error", "error": {"status": status, "body": body}}
 
 
-def _modern_ranges(key: Any, body: Any) -> dict[str, Any]:
+_OPEN_FILTER_RANGE: SourcedRange = (None, None, None, (("time_range", None),))
+
+
+def _judgement(
+    found: RequestRanges,
+    datasource: Explorable,
+    now: datetime,
+    *,
+    non_temporal: bool,
+    open_time_filter: bool,
+) -> dict[str, Any]:
+    """
+    One chart's ranges judged as the query check of its data route judges
+    them: with the global policy, its dataset's and, when the route applies
+    it, its dashboard's, each failure with the range it breaks. A range open
+    at both ends that fails first is ``unbounded``, any other failure
+    ``invalid``; limits that can't be loaded are ``unavailable``. With
+    ``open_time_filter`` an open range from an empty Time Range filter is
+    judged first. No limit lets every range run.
+    """
+    if non_temporal:
+        return {"status": "valid", "failures": [], "earliest_start": None}
+    try:
+        limits = get_effective_time_range_limits(datasource, now, found.dashboard)
+    except TimeRangeLimitsInvalidError:
+        return {"status": "unavailable", "failures": [], "earliest_start": None}
+    if limits is None:
+        return {"status": "valid", "failures": [], "earliest_start": None}
+    dashboard_id = found.dashboard.id if found.dashboard is not None else None
+    ranges = [(0, _OPEN_FILTER_RANGE)] if open_time_filter else []
+    ranges += found.ranges
+    try:
+        failures = [
+            {**failure, "range": _range(query_index, sourced)}
+            for query_index, sourced in ranges
+            for failure in judge_range(
+                sourced[0],
+                sourced[1],
+                limits,
+                time_offset=sourced[2],
+                dashboard_id=dashboard_id,
+            )
+        ]
+    except ValueError:
+        return {"status": "unavailable", "failures": [], "earliest_start": None}
+    earliest_start = bound_payload(limits.earliest_start, end=False)
+    if not failures:
+        status = "valid"
+    else:
+        first = failures[0]
+        open_range = first["range"]["since"] is None and first["range"]["until"] is None
+        status = (
+            "unbounded"
+            if first["reason"] == "UNBOUNDED_RANGE" and open_range
+            else "invalid"
+        )
+    return {"status": status, "failures": failures, "earliest_start": earliest_start}
+
+
+def _modern_ranges(
+    key: Any, body: Any
+) -> tuple[dict[str, Any], tuple[RequestRanges, Explorable, bool] | None]:
     """
     One modern chart's answer: its query context built and its access checked
     as ``POST /api/v1/chart/data`` does (``QueryContextProcessor.raise_for_access``
-    up to the time range limits check), then its ranges.
+    up to the time range limits check), then its ranges, with what judging them
+    needs when it has some.
     """
     try:
         try:
@@ -251,8 +331,11 @@ def _modern_ranges(key: Any, body: Any) -> dict[str, Any]:
         )
     except Exception as ex:  # pylint: disable=broad-except
         logger.info("Chart ranges of %s not read", key, exc_info=True)
-        return _error_answer(key, *_chart_data_error(ex))
-    return _answer(key, found, datasource, non_temporal=non_temporal)
+        return _error_answer(key, *_chart_data_error(ex)), None
+    answer = _answer(key, found, datasource, non_temporal=non_temporal)
+    if answer["status"] != "ok":
+        return answer, None
+    return answer, (found, datasource, non_temporal)
 
 
 class ChartRangesRestApi(BaseSupersetApi):
@@ -287,8 +370,8 @@ class ChartRangesRestApi(BaseSupersetApi):
           description: >-
             Each entry is the body a chart sends to its data route. Each chart
             gets its ranges, as the time range limits check of that route
-            reads them, or the status and body that route answers with. No
-            query runs.
+            reads them, judged with the limits that route applies, or the
+            status and body that route answers with. No query runs.
           requestBody:
             required: true
             content:
@@ -321,13 +404,28 @@ class ChartRangesRestApi(BaseSupersetApi):
             charts = ChartRangesRequestSchema().load(body)["charts"]
         except ValidationError as error:
             return self.response_400(message=error.messages)
-        answers = []
+        read = []
         for entry in charts:
             entry = entry if isinstance(entry, dict) else {}
-            answers.append(_modern_ranges(entry.get("key"), entry.get("query_context")))
+            answer, judged = _modern_ranges(
+                entry.get("key"), entry.get("query_context")
+            )
+            read.append((answer, judged, entry.get("open_time_filter") is True))
         # Read after every range is built, as the query check reads it after its
         # ranges, so the call's own run time never breaks a look-forward bound.
         now = datetime.now()
+        answers = []
+        for answer, judged, open_time_filter in read:
+            if judged is not None:
+                found, datasource, non_temporal = judged
+                answer["judgement"] = _judgement(
+                    found,
+                    datasource,
+                    now,
+                    non_temporal=non_temporal,
+                    open_time_filter=open_time_filter,
+                )
+            answers.append(answer)
         return self.response(
             200,
             result={
@@ -337,6 +435,155 @@ class ChartRangesRestApi(BaseSupersetApi):
                 "charts": answers,
             },
         )
+
+
+def _resolve_time_range(value: str) -> tuple[datetime | None, datetime | None]:
+    """A time range as ``GET /api/v1/time_range/`` resolves it."""
+    return get_since_until(
+        relative_start=current_app.config["DEFAULT_RELATIVE_START_TIME"],
+        relative_end=current_app.config["DEFAULT_RELATIVE_END_TIME"],
+        time_range=value,
+    )
+
+
+def _check_ranges(time_ranges: list[str]) -> list[dict[str, Any]]:
+    resolved: list[dict[str, Any]] = []
+    for value in time_ranges:
+        try:
+            since, until = _resolve_time_range(value)
+        except (ValueError, TimeRangeParseFailError, TimeRangeAmbiguousError) as ex:
+            resolved.append(
+                {
+                    "time_range": value,
+                    "status": "error",
+                    "message": _("Unexpected time range: %(error)s", error=ex),
+                }
+            )
+            continue
+        resolved.append(
+            {"time_range": value, "status": "checked", "since": since, "until": until}
+        )
+    return resolved
+
+
+class TimeRangeCheckRestApi(BaseSupersetApi):
+    """Judge time ranges against time range limits, on the permission of
+    ``GET /api/v1/time_range/``, which the picker resolves ranges with."""
+
+    method_permission_name = {"check": "time_range"}
+    allow_browser_login = True
+    class_permission_name = "Api"
+    resource_name = "time_range_limits"
+    openapi_spec_tag = "Time Range Limits"
+    openapi_spec_component_schemas = (
+        TimeRangeCheckRequestSchema,
+        TimeRangeCheckResponseSchema,
+    )
+
+    @expose("/check/", methods=("POST",))
+    @validate_feature_flags([FEATURE_FLAG])
+    @protect()
+    @safe
+    @statsd_metrics
+    @event_logger.log_this_with_context(
+        action=lambda self, *args, **kwargs: f"{self.__class__.__name__}.check",
+        log_to_statsd=False,
+    )
+    def check(self) -> Response:
+        """
+        Judge time ranges against the given levels of time range limits.
+        ---
+        post:
+          summary: Judge time ranges against time range limits
+          description: >-
+            Resolves each time range as GET /api/v1/time_range/ does and judges
+            it against the levels sent, merged as the chart data check merges
+            them. Each range gets every rule it breaks with its message, and
+            the limits in words for a range ending where it ends. The resolved
+            earliest start and latest end come back for the calendars. Reads
+            and writes nothing else; no query runs.
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/TimeRangeCheckRequestSchema'
+          responses:
+            200:
+              description: Each range's failures, and the resolved limits
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    properties:
+                      result:
+                        $ref: '#/components/schemas/TimeRangeCheckResponseSchema'
+            400:
+              $ref: '#/components/responses/400'
+            401:
+              $ref: '#/components/responses/401'
+            403:
+              $ref: '#/components/responses/403'
+            404:
+              $ref: '#/components/responses/404'
+        """
+        body = request.get_json(silent=True)
+        if body is None:
+            return self.response_400(message=_("Request is not JSON"))
+        try:
+            loaded = TimeRangeCheckRequestSchema().load(body)
+        except ValidationError as error:
+            return self.response_400(message=error.messages)
+        unavailable = False
+        try:
+            levels = parse_levels(loaded["levels"])
+        except LevelsInvalidError as ex:
+            return self.response_400(message=str(ex))
+        except TimeRangeLimitsInvalidError:
+            levels, unavailable = [], True
+        ranges = _check_ranges(loaded["time_ranges"])
+        # Read after the ranges resolve, as GET /api/v1/time_range/ resolves
+        # "today : now" after them.
+        now = datetime.now()
+        today = midnight(now)
+        result: dict[str, Any] = {
+            "now": now.isoformat(),
+            "today": today.isoformat(),
+            "timezone": server_timezone(now),
+            "unavailable": unavailable,
+            "limits": None,
+            "ranges": [],
+        }
+        if unavailable:
+            return self.response(200, result=result)
+        limits = resolve_levels(levels, now)
+        result["limits"] = limits_payload(limits, today)
+        for item in ranges:
+            if item["status"] != "checked":
+                result["ranges"].append(item)
+                continue
+            since, until = item["since"], item["until"]
+            try:
+                failures = judge_range(since, until, limits)
+            except ValueError as ex:
+                result["ranges"].append(
+                    {
+                        "time_range": item["time_range"],
+                        "status": "error",
+                        "message": _("Unexpected time range: %(error)s", error=ex),
+                    }
+                )
+                continue
+            result["ranges"].append(
+                {
+                    **item,
+                    "since": _iso(since),
+                    "until": _iso(until),
+                    "failures": failures,
+                    **limit_text(limits, until or today),
+                }
+            )
+        return self.response(200, result=result)
 
 
 class EditorNoticeRestApi(BaseSupersetApi):

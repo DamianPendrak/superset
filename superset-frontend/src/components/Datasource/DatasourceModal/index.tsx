@@ -590,6 +590,8 @@ const DatasourceModal: FunctionComponent<DatasourceModalProps> = ({
               <TimeRangeLimitsSection
                 level="dataset"
                 global={limits.global}
+                globalLabels={limits.globalLabels}
+                effectiveLabels={limits.effectiveLabels}
                 value={limits.value}
                 stored={limits.stored}
                 needsReview={limits.needsReview}

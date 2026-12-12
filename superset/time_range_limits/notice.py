@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any, TYPE_CHECKING
 from uuid import UUID, uuid3
 
@@ -27,11 +28,14 @@ from sqlalchemy.exc import IntegrityError
 from superset.extensions import security_manager
 from superset.key_value.types import JsonKeyValueCodec, KeyValueResource
 from superset.key_value.utils import get_uuid_namespace
+from superset.time_range_limits.judge import limit_text
 from superset.time_range_limits.policy import (
     load_global_limits,
+    midnight,
     never_longer,
     parse_rule,
     policy_as_dict,
+    resolve_time_range_limits,
     RULES,
     TimeRangeLimits,
     TimeRangeLimitsInvalidError,
@@ -107,7 +111,8 @@ def editor_notice(
 ) -> dict[str, str] | None:
     """
     The notice the current user gets about the global policy when they edit the
-    dashboard; ``None`` for everyone else, and when the marker can't be read.
+    dashboard, with the global limits in words at the server clock; ``None`` for
+    everyone else, and when the marker can't be read.
     """
     from superset.daos.key_value import KeyValueDAO
 
@@ -134,7 +139,12 @@ def editor_notice(
         except Exception:  # pylint: disable=broad-except
             acknowledged = None
     kind = editor_notice_kind(global_limits, acknowledged)
-    return {"kind": kind} if kind else None
+    if not kind:
+        return None
+    now = datetime.now()
+    resolved = resolve_time_range_limits([("global", global_limits)], now)
+    limits = limit_text(resolved, midnight(now))["parts"] if resolved else ""
+    return {"kind": kind, "limits": limits}
 
 
 def _already_acknowledged(ex: Exception) -> None:

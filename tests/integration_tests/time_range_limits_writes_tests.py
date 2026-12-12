@@ -1722,6 +1722,13 @@ class TestLimitsApiWithData(SupersetTestCase):
         assert answer["dashboard_id"] == self.ids["dashboard"]
         (found,) = answer["ranges"]
         assert found["source"][0]["kind"] in {"time_range", "adhoc_filter"}
+        # Judged with the limits the chart data route applies.
+        judgement = answer["judgement"]
+        assert judgement["status"] == "invalid", judgement
+        assert [failure["reason"] for failure in judgement["failures"]] == [
+            "MAX_SPAN_EXCEEDED"
+        ]
+        assert judgement["failures"][0]["range"] == found
 
     @with_feature_flags(**FLAG_ON)
     def test_dashboard_charts_check_lists_a_chart_the_policy_would_refuse(
@@ -1743,7 +1750,10 @@ class TestLimitsApiWithData(SupersetTestCase):
         assert stricter.json["result"]["charts"][0]["reason_code"] == (
             "MAX_SPAN_EXCEEDED"
         )
-        assert looser.status_code == 422, looser.json
+        # A looser policy gets the editor's field errors and lists nothing else.
+        assert looser.status_code == 200, looser.json
+        assert list(looser.json["result"]["field_errors"]) == ["max_span.quantity"]
+        assert looser.json["result"]["charts"] == []
 
     @with_feature_flags(**FLAG_ON)
     def test_dashboard_charts_check_leaves_out_charts_the_editor_cannot_access(

@@ -33,6 +33,7 @@ import {
   NeedsReview,
   Policy,
   RULE_NAMES,
+  RuleLabels,
   RuleName,
   TimeGrain,
   LIMIT_REQUEST_OPTIONS,
@@ -96,6 +97,10 @@ type CommonResult = {
    */
   unitGone: boolean;
   global: Policy | null;
+  /** Each global rule in the editor's words, `null` when unset. */
+  globalLabels?: Record<RuleName, string | null>;
+  /** What the global and the stored policy enforce together, per rule. */
+  effectiveLabels?: RuleLabels;
   needsReview: NeedsReview[];
   eligibleTimeGrains: TimeGrain[];
   timeGrainLabels?: Record<string, string>;
@@ -279,16 +284,12 @@ function useTimeRangeLimits(
     [value, eligibleTimeGrains],
   );
 
-  const errors = useMemo(
+  // What the form can tell alone; the save check waits for these.
+  const formErrors = useMemo(
     () =>
       state === 'ready' && !noTimeColumn
         ? {
-            ...serverErrors,
-            ...validateTimeRangeLimits({
-              global,
-              value,
-              stored,
-            }),
+            ...validateTimeRangeLimits({ value, stored }),
             ...Object.fromEntries(
               Object.keys(gone).map(rule => [
                 `${rule}.time_grain`,
@@ -297,20 +298,21 @@ function useTimeRangeLimits(
             ),
           }
         : {},
-    [state, noTimeColumn, serverErrors, global, value, stored, gone],
+    [state, noTimeColumn, value, stored, gone],
   );
 
   const datasets =
     (payload as DashboardLimitsPayload | undefined)?.datasets ?? [];
+  const proposedPolicy = policyPayload(value);
   const saveCheck = useSaveCheck({
     endpoint: `${endpoint}charts/`,
-    policy: policyPayload(value),
+    policy: proposedPolicy,
     enabled:
       level === 'dashboard'
         ? dashboardSaveCheckEnabled({
             flag,
             state,
-            errors,
+            errors: { ...serverErrors, ...formErrors },
             global,
             value,
             datasets,
@@ -320,11 +322,25 @@ function useTimeRangeLimits(
             isSqla,
             state,
             noTimeColumn,
-            errors,
+            errors: { ...serverErrors, ...formErrors },
             global,
             value,
           }),
   });
+
+  // The save check's field errors, while they are for the edited policy.
+  const checkErrors =
+    saveCheck.result?.field_errors &&
+    JSON.stringify(saveCheck.checkedPolicy) === JSON.stringify(proposedPolicy)
+      ? saveCheck.result.field_errors
+      : undefined;
+  const errors = useMemo(
+    () =>
+      state === 'ready' && !noTimeColumn
+        ? { ...serverErrors, ...checkErrors, ...formErrors }
+        : {},
+    [state, noTimeColumn, serverErrors, checkErrors, formErrors],
+  );
 
   const onChange = useCallback(
     (next: DraftPolicy) => {
@@ -388,6 +404,8 @@ function useTimeRangeLimits(
     failure,
     unitGone,
     global,
+    globalLabels: payload?.global_labels,
+    effectiveLabels: payload?.effective_labels,
     needsReview: payload?.needs_review ?? [],
     eligibleTimeGrains,
     timeGrainLabels: payload?.time_grain_labels,

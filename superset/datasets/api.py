@@ -125,6 +125,8 @@ from superset.time_range_limits.policy import (
 )
 from superset.time_range_limits.save_check import (
     dataset_save_check,
+    editor_summary,
+    empty_save_check,
     load_stored_levels,
     proposed_policy,
     ProposedPolicyError,
@@ -2645,13 +2647,22 @@ class DatasetRestApi(SoftDeleteApiMixin, BaseSupersetModelRestApi):
         try:
             with limit_scope(dataset_id=table.id):
                 levels = load_stored_levels([table])
-                policy = proposed_policy(
+                summary = editor_summary(
                     kwargs["rison"],
                     table.extra,
-                    "dataset",
+                    levels.global_limits,
                     lambda: levels.datasets[table.id],
                 )
-                result = dataset_save_check(table, levels, policy, datetime.now())
+                if summary["field_errors"]:
+                    result = {**empty_save_check(), "truncated": False}
+                else:
+                    policy = proposed_policy(
+                        kwargs["rison"],
+                        table.extra,
+                        "dataset",
+                        lambda: levels.datasets[table.id],
+                    )
+                    result = dataset_save_check(table, levels, policy, datetime.now())
         except TimeRangeLimitsUnavailableError as ex:
             return json_error_response(
                 [without_stored_value(ex.error, keep_for_level_editor=True)],
@@ -2661,7 +2672,7 @@ class DatasetRestApi(SoftDeleteApiMixin, BaseSupersetModelRestApi):
             if ex.status == 400:
                 return self.response_400(message=ex.messages)
             return self.response_422(message=ex.messages)
-        return self.response(200, result=result)
+        return self.response(200, result={**result, **summary})
 
     @staticmethod
     def render_dataset_fields(

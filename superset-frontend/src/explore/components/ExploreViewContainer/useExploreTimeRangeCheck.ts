@@ -27,7 +27,7 @@ import {
   ChartRangesCall,
   ChartRangesEntry,
   ChartRangesJudgement,
-  chartRangesLimits,
+  chartEarliestStart,
   describeFailure,
   fetchChartRanges,
   hasLimits,
@@ -147,8 +147,8 @@ type Answer =
 
 /**
  * Check the ranges of the request Explore would send now with the chart
- * ranges endpoint, and judge them with the global, dataset and (when the
- * server applies it) dashboard limits. The status is `pending` as soon as the
+ * ranges endpoint, which judges them with the global, dataset and (when it
+ * applies it) dashboard limits. The status is `pending` as soon as the
  * key changes; only the request waits for the edits to settle. Returns a
  * callback that sends the check again.
  */
@@ -160,7 +160,6 @@ export default function useExploreTimeRangeCheck({
   force,
   controls,
   limits,
-  datasetName,
 }: {
   enabled: boolean;
   checkKey: string;
@@ -169,7 +168,6 @@ export default function useExploreTimeRangeCheck({
   force: boolean;
   controls: ControlStateMapping;
   limits: ExploreTimeRangeLimits | undefined;
-  datasetName: string;
 }) {
   const dispatch =
     useDispatch<ThunkDispatch<LimitsRootState, undefined, AnyAction>>();
@@ -360,32 +358,16 @@ export default function useExploreTimeRangeCheck({
         }
       }
     }
-    const chartLevels = {
-      global: policy.levels[0]?.policy ?? null,
-      datasets:
-        policy.datasetId === null
-          ? []
-          : [
-              {
-                id: policy.datasetId,
-                name: datasetName,
-                policy: policy.levels[1]?.policy ?? {
-                  max_span: null,
-                  max_look_back: null,
-                  max_look_forward: null,
-                },
-              },
-            ],
-      dashboard: dashboard?.status === 'loaded' ? dashboard.policy : null,
-    };
-    const judgements = judgeChartRanges(answer.calls, chartLevels);
-    const bound = chartRangesLimits(
-      answer.calls,
-      chartLevels,
-      ENTRY_KEY,
-    )?.earliestStart;
+    // The server judged the ranges with the limits the chart data route
+    // applies; the levels above only decide when its answer can be shown.
+    const judgements = judgeChartRanges(answer.calls);
+    const bound = chartEarliestStart(answer.calls, ENTRY_KEY);
     const earliestStart = bound
-      ? { value: bound.value.format(SERVER_DATE_FORMAT), limit: bound.limit }
+      ? {
+          value: bound.value.format(SERVER_DATE_FORMAT),
+          limit: bound.limit,
+          dayReason: bound.dayReason,
+        }
       : null;
     const judgement = judgements[ENTRY_KEY] ?? {
       status: 'unavailable' as const,
@@ -431,7 +413,6 @@ export default function useExploreTimeRangeCheck({
     limits?.refreshing,
     dashboard,
     dashboardId,
-    datasetName,
     waitingForDashboard,
     dispatch,
   ]);

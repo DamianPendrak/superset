@@ -20,7 +20,7 @@ import thunk from 'redux-thunk';
 import { Provider } from 'react-redux';
 import configureMockStore from 'redux-mock-store';
 import fetchMock from 'fetch-mock';
-import rison from 'rison';
+import { isEqual } from 'lodash-es';
 
 import {
   act,
@@ -37,6 +37,7 @@ import {
   NO_TIME_RANGE,
   fetchTimeRange,
   SupersetClient,
+  type Level,
   type Policy,
   type Source,
   type TimeRangeLimits,
@@ -51,6 +52,24 @@ import DateFilterLabel from '..';
 import type { PartitionFilterMapping } from '@superset-ui/chart-controls';
 import { DateFilterControlProps } from '../types';
 import { DateFilterTestKey } from '../utils';
+import type {
+  ServerFailure,
+  ServerLimits,
+  TimeRangeCheckResult,
+} from 'src/utils/timeRangeLimits';
+import {
+  CHECK_URL,
+  checkedTimeRanges,
+  lookBackFailure,
+  lookForwardFailure,
+  mockTimeRangeCheck,
+  serverBound,
+  serverFailure,
+  serverLimit,
+  serverLimits,
+  spanFailure,
+  unboundedFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
 
 // A Proxy, not a spread copy: the package imports itself, so a copy taken
 // while it is still loading would miss exports like getClientErrorObject.
@@ -701,8 +720,11 @@ test('with a partition mapping the glyph sits beside a trigger that fills the ro
 });
 
 /*
- * Time range limits. The server's clock is 2025-05-31 14:30; its answers below
- * are the ones /api/v1/time_range/ gave for these ranges at that time.
+ * Time range limits. The server judges each range
+ * (superset/time_range_limits/judge.py); its clock is 2025-05-31 14:30. The
+ * answers below are the ones POST /api/v1/time_range_limits/check/ gives for
+ * these ranges and policies at that time, so these tests check how the
+ * picker shows them.
  */
 
 const SERVER: Record<string, [string, string]> = {
@@ -711,6 +733,7 @@ const SERVER: Record<string, [string, string]> = {
   'Last week': ['2025-05-24T00:00:00', '2025-05-31T00:00:00'],
   'Last month': ['2025-04-30T00:00:00', '2025-05-31T00:00:00'],
   'Last 3 months': ['2025-08-04T00:00:00', '2025-11-04T00:00:00'],
+  'Last 3 months : ': ['2025-08-04T00:00:00', ''],
   'Last quarter': ['2025-02-28T00:00:00', '2025-05-31T00:00:00'],
   'Last year': ['2024-05-31T00:00:00', '2025-05-31T00:00:00'],
   'previous calendar week': ['2025-05-19T00:00:00', '2025-05-26T00:00:00'],
@@ -766,20 +789,12 @@ const PRESETS = [
   'year to date',
 ];
 
-type TimeRangeItem = { timeRange: string; shift?: string };
-
-const requestOf = (url: string): string | TimeRangeItem[] =>
-  rison.decode(new URL(url).searchParams.get('q')!);
-
-const timeRangeRequests = () =>
-  fetchMock.callHistory
-    .calls()
-    .filter(call => call.url.includes('/api/v1/time_range/'))
-    .map(call => requestOf(call.url));
+// The time ranges of each check call, in order.
+const timeRangeRequests = checkedTimeRanges;
 
 const presetRequests = () =>
   timeRangeRequests().filter(
-    request => Array.isArray(request) && request.length === PRESETS.length + 1,
+    request => request.length === PRESETS.length && request[0] === PRESETS[0],
   );
 
 let holds: Record<string, Promise<void>> = {};
@@ -795,7 +810,7 @@ const hold = (timeRange: string) => {
   return release;
 };
 
-// Like `hold`, but the presets list request still answers at once.
+// Like `hold`, but the preset calls still answer at once.
 const holdDraft = (timeRange: string) => {
   let release!: () => void;
   draftHolds[timeRange] = new Promise<void>(done => {
@@ -810,41 +825,6 @@ const settled = () =>
     await fetchMock.callHistory.flush(true);
     await new Promise(done => setTimeout(done, 0));
   });
-
-function mockServer() {
-  fetchMock.get(
-    'glob:*/api/v1/time_range/*',
-    async ({ url }: { url: string }) => {
-      const request = requestOf(url);
-      const items =
-        typeof request === 'string' ? [{ timeRange: request }] : request;
-      if (failPresets && items.length === PRESETS.length + 1) {
-        return { status: 500, body: { message: 'Server error' } };
-      }
-      await Promise.all(items.map(item => holds[item.timeRange]));
-      if (items.length !== PRESETS.length + 1) {
-        await Promise.all(items.map(item => draftHolds[item.timeRange]));
-      }
-      const results = items.map(({ timeRange }) => {
-        const [since, until] = resolve(timeRange);
-        return { since, until, timeRange, shift: null };
-      });
-      if (results.some(({ since, until }) => since && until && since > until)) {
-        return { status: 400, body: { message: START_AFTER_END } };
-      }
-      return { result: results };
-    },
-  );
-}
-
-beforeAll(() => fetchMock.mockGlobal());
-afterAll(() => fetchMock.hardReset());
-afterEach(() => {
-  fetchMock.clearHistory().removeRoutes();
-  holds = {};
-  draftHolds = {};
-  failPresets = false;
-});
 
 const rule = (quantity: number, timeGrain: string) => ({
   quantity,
@@ -862,6 +842,317 @@ const POLICY_A = policy({
   max_span: rule(3, 'P1M'),
   max_look_back: rule(13, 'P1M'),
   max_look_forward: rule(0, 'P1D'),
+});
+
+const NO_VALID_RANGE_POLICY = policy({
+  max_look_back: rule(0, 'PT1H'),
+  max_look_forward: rule(0, 'PT1H'),
+});
+
+/**
+ * A policy's limits as the server resolves them, and the ranges that fail;
+ * `everyRange` when every range, open or closed, fails the same way.
+ */
+type Judgement = {
+  limits: ServerLimits;
+  failures?: Record<string, ServerFailure[]>;
+  everyRange?: ServerFailure[];
+};
+
+/** The limit line of one level, as the server words it. */
+const levelLines = (source: Source, parts: string) => ({
+  parts,
+  line: `${
+    {
+      dashboard: 'Limit on this dashboard',
+      dataset: 'Limit on this dataset',
+      global: 'Admin limit',
+    }[source]
+  }: ${parts}.`,
+  dashboardLine: `Limit on this dashboard: ${parts}`,
+});
+
+const NO_VALID_RANGE =
+  'No time range fits the limits: the earliest start (now) is not before the latest end (now). Ask an editor or admin to fix the limits.';
+
+function policyAJudgement(source: Source): Judgement {
+  const span = serverLimit(3, 'P1M', '3 months', source);
+  const back = serverLimit(13, 'P1M', '13 months', source);
+  const forward = serverLimit(0, 'P1D', '0 days', source);
+  const longer = (length: string) => spanFailure(span, length);
+  const early = lookBackFailure(back, 'Apr 30, 2024 (13 months ago)');
+  const late = lookForwardFailure(forward, 'today');
+  return {
+    limits: serverLimits({
+      maxSpan: [span],
+      earliestStart: serverBound(
+        '2024-04-30T00:00:00',
+        back,
+        'Before the earliest start allowed (Apr 30, 2024)',
+      ),
+      latestEnd: serverBound('2025-06-01T00:00:00', forward, 'After today'),
+      ...levelLines(
+        source,
+        'up to 3 months, within the last 13 months, no future dates',
+      ),
+    }),
+    failures: {
+      'Last year': [longer('12 months')],
+      'Last 6 months': [longer('6 months')],
+      'previous calendar year': [longer('12 months'), early],
+      'Current week': [late],
+      'Current quarter': [late],
+      'Current year': [longer('12 months'), late],
+      'year to date': [longer('5 months')],
+      'Last 3 months': [late],
+      '2025-01-01 : 2025-05-31': [longer('5 months')],
+      '2025-01-01T00:00:00 : 2025-05-31T00:00:00': [longer('5 months')],
+      '2024-02-28 : 2024-05-31': [longer('4 months'), early],
+      '2023-01-01 : 2025-05-31': [longer('29 months'), early],
+      '2024-01-01 : 2025-05-31': [longer('17 months'), early],
+      '2025-05-01 : 2025-06-02': [late],
+      '2025-05-02 : 2025-06-02': [late],
+      '2025-03-01 : 2025-06-02': [longer('4 months'), late],
+      '2025-03-01T00:00:00 : 2025-06-02T00:00:00': [longer('4 months'), late],
+    },
+  };
+}
+
+/** The answers by policy, for a single level of `source`. */
+function judgementOf(rules: Policy, source: Source): Judgement | null {
+  const same = (other: Policy) => isEqual(rules, other);
+  if (same(POLICY_A)) {
+    return policyAJudgement(source);
+  }
+  if (same(policy({ max_look_back: rule(13, 'P1M') }))) {
+    const back = serverLimit(13, 'P1M', '13 months', source);
+    return {
+      limits: serverLimits({
+        earliestStart: serverBound(
+          '2024-04-30T00:00:00',
+          back,
+          'Before the earliest start allowed (Apr 30, 2024)',
+        ),
+        ...levelLines(source, 'within the last 13 months'),
+      }),
+      failures: {
+        '2024-01-01T00:00:00 : 2025-05-31T00:00:00': [
+          lookBackFailure(back, 'Apr 30, 2024 (13 months ago)'),
+        ],
+      },
+    };
+  }
+  if (same(policy({ max_look_back: rule(2, 'P1Y') }))) {
+    return {
+      limits: serverLimits({
+        earliestStart: serverBound(
+          '2023-05-31T00:00:00',
+          serverLimit(2, 'P1Y', '2 years', source),
+          'Before the earliest start allowed (May 31, 2023)',
+        ),
+        ...levelLines(source, 'within the last 2 years'),
+      }),
+    };
+  }
+  if (same(policy({ max_span: rule(3, 'P1M') }))) {
+    const span = serverLimit(3, 'P1M', '3 months', source);
+    return {
+      limits: serverLimits({
+        maxSpan: [span],
+        ...levelLines(source, 'up to 3 months'),
+      }),
+      failures: {
+        '2025-01-01T00:00:00 : 2025-05-31T00:00:00': [
+          spanFailure(span, '5 months'),
+        ],
+      },
+    };
+  }
+  if (same(NO_VALID_RANGE_POLICY)) {
+    const back = serverLimit(0, 'PT1H', '0 hours', source);
+    const forward = serverLimit(0, 'PT1H', '0 hours', source);
+    return {
+      limits: serverLimits({
+        earliestStart: serverBound(
+          '2025-05-31T14:30:00',
+          back,
+          'Before the earliest start allowed (May 31, 2025 14:30)',
+        ),
+        latestEnd: serverBound('2025-05-31T14:30:00', forward, 'After today'),
+        ...levelLines(source, 'from now, up to now'),
+      }),
+      everyRange: [
+        serverFailure({ reason: 'NO_VALID_RANGE', message: NO_VALID_RANGE }),
+      ],
+    };
+  }
+  if (
+    same(
+      policy({
+        max_span: rule(1, 'P1M'),
+        max_look_back: rule(2, 'P1M'),
+        max_look_forward: rule(0, 'P1D'),
+      }),
+    )
+  ) {
+    // Judged on 2026-11-04 14:30.
+    return {
+      limits: serverLimits({
+        maxSpan: [serverLimit(1, 'P1M', '1 month', source)],
+        earliestStart: serverBound(
+          '2026-09-04T00:00:00',
+          serverLimit(2, 'P1M', '2 months', source),
+          'Before the earliest start allowed (Sep 4, 2026)',
+        ),
+        latestEnd: serverBound(
+          '2026-11-05T00:00:00',
+          serverLimit(0, 'P1D', '0 days', source),
+          'After today',
+        ),
+        ...levelLines(
+          source,
+          'up to 1 month, within the last 2 months, no future dates',
+        ),
+      }),
+    };
+  }
+  if (
+    same(
+      policy({
+        max_span: rule(3, 'P1M'),
+        max_look_back: rule(2, 'P1Y'),
+        max_look_forward: rule(2, 'P1Y'),
+      }),
+    )
+  ) {
+    const span = serverLimit(3, 'P1M', '3 months', source);
+    return {
+      limits: serverLimits({
+        maxSpan: [span],
+        earliestStart: serverBound(
+          '2023-05-31T00:00:00',
+          serverLimit(2, 'P1Y', '2 years', source),
+          'Before the earliest start allowed (May 31, 2023)',
+        ),
+        latestEnd: serverBound(
+          '2027-06-01T00:00:00',
+          serverLimit(2, 'P1Y', '2 years', source),
+          'After the latest end allowed (May 31, 2027)',
+        ),
+        ...levelLines(
+          source,
+          'up to 3 months, within the last 2 years, up to 2 years ahead',
+        ),
+      }),
+      failures: {
+        '2025-05-01T00:00:00 : 2026-05-31T00:00:00': [
+          spanFailure(span, '13 months'),
+        ],
+      },
+    };
+  }
+  const days = [90, 60].find(count =>
+    same(policy({ max_span: rule(count, 'P1D') })),
+  );
+  if (days) {
+    const span = serverLimit(days, 'P1D', `${days} days`, source);
+    return {
+      limits: serverLimits({
+        maxSpan: [span],
+        ...levelLines(source, `up to ${days} days`),
+      }),
+      failures:
+        days === 60
+          ? {
+              '2025-01-01T00:00:00 : 2025-03-17T00:00:00': [
+                spanFailure(span, '75 days'),
+              ],
+              '2025-01-01T00:00:00 : 2025-05-01T00:00:00': [
+                spanFailure(span, '120 days'),
+              ],
+            }
+          : {},
+    };
+  }
+  // A time grain with no length, such as P1Q: the server can't judge.
+  return null;
+}
+
+/** Every range fails as unbounded without a start or an end. */
+function openFailures(since: string, until: string): ServerFailure[] {
+  if (!since && !until) {
+    return [unboundedFailure()];
+  }
+  if (!until) {
+    return [unboundedFailure('An end date is required.', { field: 'end' })];
+  }
+  return [];
+}
+
+function mockServer() {
+  fetchMock.post(CHECK_URL, async ({ options }) => {
+    const { levels, time_ranges: timeRanges } = JSON.parse(
+      String(options.body),
+    ) as { levels: Level[]; time_ranges: string[] };
+    if (failPresets && isEqual(timeRanges, PRESETS)) {
+      return { status: 500, body: { message: 'Server error' } };
+    }
+    await Promise.all(timeRanges.map(timeRange => holds[timeRange]));
+    if (timeRanges.length === 1) {
+      await draftHolds[timeRanges[0]];
+    }
+    const [{ source, policy: rules }] = levels;
+    const judgement = rules && judgementOf(rules, source);
+    const result: TimeRangeCheckResult = {
+      now: '2025-05-31T14:30:00',
+      today: '2025-05-31T00:00:00',
+      timezone: 'UTC',
+      unavailable: !judgement,
+      limits: judgement ? judgement.limits : null,
+      ranges: judgement
+        ? timeRanges.map(timeRange => {
+            const [since, until] = resolve(timeRange);
+            if (since && until && since > until) {
+              return {
+                time_range: timeRange,
+                status: 'error' as const,
+                message: START_AFTER_END,
+              };
+            }
+            const {
+              span,
+              parts,
+              line,
+              dashboard_line: dashboardLine,
+            } = judgement.limits;
+            return {
+              time_range: timeRange,
+              status: 'checked' as const,
+              since: since || null,
+              until: until || null,
+              failures: judgement.everyRange ?? [
+                ...openFailures(since, until),
+                ...(judgement.failures?.[timeRange] ?? []),
+              ],
+              span,
+              parts,
+              line,
+              dashboard_line: dashboardLine,
+            };
+          })
+        : [],
+    };
+    return { result };
+  });
+}
+
+beforeAll(() => fetchMock.mockGlobal());
+afterAll(() => fetchMock.hardReset());
+afterEach(() => {
+  fetchMock.clearHistory().removeRoutes();
+  holds = {};
+  draftHolds = {};
+  failPresets = false;
 });
 
 const limitsOn = (
@@ -1131,9 +1422,7 @@ test('with limits on, the empty range warning follows the current draft only', a
   await waitFor(() =>
     expect(
       timeRangeRequests().some(
-        request =>
-          Array.isArray(request) &&
-          request[0].timeRange === '2025-05-02 : 2025-05-02',
+        request => request[0] === '2025-05-02 : 2025-05-02',
       ),
     ).toBe(true),
   );
@@ -1230,9 +1519,7 @@ test('a field is not marked invalid while the check of its new value is pending'
   await waitFor(() =>
     expect(
       timeRangeRequests().some(
-        request =>
-          Array.isArray(request) &&
-          request[0].timeRange === '2025-05-01 : 2025-05-31',
+        request => request[0] === '2025-05-01 : 2025-05-31',
       ),
     ).toBe(true),
   );
@@ -1329,9 +1616,7 @@ test('Apply waits for the check of the current draft and ignores late answers', 
   await waitFor(() =>
     expect(
       timeRangeRequests().some(
-        request =>
-          Array.isArray(request) &&
-          request[0].timeRange === '2025-01-01 : 2025-05-31',
+        request => request[0] === '2025-01-01 : 2025-05-31',
       ),
     ).toBe(true),
   );
@@ -1360,17 +1645,14 @@ test('Apply waits for the check of the current draft and ignores late answers', 
   expect(onChange).toHaveBeenCalledWith('2025-04-01 : 2025-05-31');
 });
 
-test('a 400 shows its message in the row, also for the applied value', async () => {
+test('a range the server rejects shows its message in the row, also for the applied value', async () => {
   renderPicker('2025-06-01 : 2025-05-01', limitsOn());
   const checksOfValue = () =>
     timeRangeRequests().filter(
       request =>
-        Array.isArray(request) &&
-        request.length === 2 &&
-        request[0].timeRange === '2025-06-01 : 2025-05-01',
+        request.length === 1 && request[0] === '2025-06-01 : 2025-05-01',
     ).length;
   await waitFor(() => expect(checksOfValue()).toBeGreaterThan(0));
-  expect(timeRangeRequests()).not.toContain('2025-06-01 : 2025-05-01');
   await settled();
   const onMount = checksOfValue();
 
@@ -1382,14 +1664,12 @@ test('a 400 shows its message in the row, also for the applied value', async () 
   expect(applyButton()).toBeDisabled();
 });
 
-test('a 400 for the applied value shows in the row while the open check is pending', async () => {
+test('a rejected applied value shows in the row while the open check is pending', async () => {
   renderPicker('2025-06-01 : 2025-05-01', limitsOn());
   const checksOfValue = () =>
     timeRangeRequests().filter(
       request =>
-        Array.isArray(request) &&
-        request.length === 2 &&
-        request[0].timeRange === '2025-06-01 : 2025-05-01',
+        request.length === 1 && request[0] === '2025-06-01 : 2025-05-01',
     ).length;
   await waitFor(() => expect(checksOfValue()).toBeGreaterThan(0));
   await settled();
@@ -1435,7 +1715,7 @@ test('the limit line of policy A', async () => {
 });
 
 test('a timed-out check shows the could-not-be-checked text and keeps Apply disabled', async () => {
-  const get = jest.spyOn(SupersetClient, 'get').mockRejectedValue({
+  const post = jest.spyOn(SupersetClient, 'post').mockRejectedValue({
     error: 'Request timed out',
     statusText: 'timeout',
     timeout: 10000,
@@ -1447,25 +1727,25 @@ test('a timed-out check shows the could-not-be-checked text and keeps Apply disa
     expect(rowAlert()).toHaveTextContent('Time range could not be checked.'),
   );
   expect(applyButton()).toBeDisabled();
-  expect(get).toHaveBeenCalled();
-  get.mock.calls.forEach(([request]) =>
+  expect(post).toHaveBeenCalled();
+  post.mock.calls.forEach(([request]) =>
     expect(request).toMatchObject({
       timeout: 10000,
       fetchRetryOptions: { retries: 0 },
     }),
   );
-  get.mockRestore();
+  post.mockRestore();
 });
 
 test('a failed applied check replaces the previous range in the trigger and marks it invalid', async () => {
-  const realGet = SupersetClient.get.bind(SupersetClient);
+  const realPost = SupersetClient.post.bind(SupersetClient);
   let down = false;
-  const get = jest
-    .spyOn(SupersetClient, 'get')
+  const post = jest
+    .spyOn(SupersetClient, 'post')
     .mockImplementation(request =>
       down
         ? Promise.reject({ error: 'Request timed out', statusText: 'timeout' })
-        : realGet(request),
+        : realPost(request),
     );
   mockServer();
   const element = (value: string) => (
@@ -1491,15 +1771,15 @@ test('a failed applied check replaces the previous range in the trigger and mark
     expect(trigger()).toHaveAttribute('aria-invalid', 'true'),
   );
   expect(trigger()).not.toHaveTextContent('2025-05-20 ≤ col < 2025-05-25');
-  get.mockRestore();
+  post.mockRestore();
 });
 
 test.each([
   ['a timed-out check', '2025-05-20 : 2025-05-25', true],
   ['a rejected expression', '2025-05-25 : 2025-05-20', false],
 ])('the trigger is aria-invalid after %s', async (_, value, timedOut) => {
-  const get = timedOut
-    ? jest.spyOn(SupersetClient, 'get').mockRejectedValue({
+  const post = timedOut
+    ? jest.spyOn(SupersetClient, 'post').mockRejectedValue({
         error: 'Request timed out',
         statusText: 'timeout',
       })
@@ -1509,7 +1789,7 @@ test.each([
   await waitFor(() =>
     expect(trigger()).toHaveAttribute('aria-invalid', 'true'),
   );
-  get?.mockRestore();
+  post?.mockRestore();
 });
 
 test('one preset call per open resolves the built-in presets and the clock', async () => {
@@ -1517,9 +1797,7 @@ test('one preset call per open resolves the built-in presets and the clock', asy
   await openPicker();
   await waitFor(() => expect(presetRequests()).toHaveLength(1));
 
-  expect(presetRequests()).toEqual([
-    [...PRESETS, 'today : now'].map(timeRange => ({ timeRange })),
-  ]);
+  expect(presetRequests()).toEqual([PRESETS]);
 
   await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
   await openPicker();
@@ -1642,10 +1920,7 @@ test('a newly checked preset is not marked invalid while its check is pending', 
 
   await waitFor(() =>
     expect(
-      timeRangeRequests().some(
-        request =>
-          Array.isArray(request) && request[0].timeRange === 'Current day',
-      ),
+      timeRangeRequests().some(request => request[0] === 'Current day'),
     ).toBe(true),
   );
   expect(applyButton()).toBeDisabled();
@@ -1834,12 +2109,7 @@ async function withCustomPresets(
 }
 
 const customRequests = (presets: string[]) =>
-  timeRangeRequests().filter(
-    request =>
-      Array.isArray(request) &&
-      request.length === presets.length + 1 &&
-      request[0].timeRange === presets[0],
-  );
+  timeRangeRequests().filter(request => isEqual(request, presets));
 
 test('a custom preset that breaks the limits is disabled with a Last-style reason', async () => {
   await withCustomPresets(CUSTOM_PRESETS, async () => {
@@ -1857,13 +2127,9 @@ test('a custom preset that breaks the limits is disabled with a Last-style reaso
       ).toBeDisabled(),
     );
     expect(screen.getByRole('radio', { name: 'Last 10 days' })).toBeEnabled();
-    expect(presetRequests()).toEqual([
-      [...PRESETS, 'today : now'].map(timeRange => ({ timeRange })),
-    ]);
+    expect(presetRequests()).toEqual([PRESETS]);
     expect(customRequests(Object.keys(CUSTOM_PRESETS))).toEqual([
-      ['Last 6 months', 'Last 10 days', 'today : now'].map(timeRange => ({
-        timeRange,
-      })),
+      ['Last 6 months', 'Last 10 days'],
     ]);
     expect(screen.getByText(DISABLED_LINE)).toBeInTheDocument();
 
@@ -2031,17 +2297,33 @@ test('near midnight a "Specific Date/Time" Start defaults to the browser day, wh
     if (/^\d{4}-\d{2}-\d{2}T/.test(part)) return part;
     return '2025-01-01T00:00:00';
   };
-  fetchMock.get('glob:*/api/v1/time_range/*', ({ url }: { url: string }) => {
-    const request = requestOf(url);
-    const items =
-      typeof request === 'string' ? [{ timeRange: request }] : request;
-    return {
-      result: items.map(({ timeRange }) => {
-        const [since, until] = timeRange.split(' : ').map(serverPart);
-        return { since, until, timeRange, shift: null };
+  // The server's answer at 01:00 on Jan 2: the start can't be before today.
+  const back = serverLimit(0, 'P1D', '0 days', 'dashboard');
+  const forward = serverLimit(0, 'P1D', '0 days', 'dashboard');
+  mockTimeRangeCheck(
+    timeRange => {
+      const [since, until] = timeRange.split(' : ').map(serverPart);
+      return {
+        since,
+        until,
+        failures:
+          since < '2025-01-02T00:00:00' ? [lookBackFailure(back, 'today')] : [],
+      };
+    },
+    {
+      now: '2025-01-02T01:00:00',
+      today: '2025-01-02T00:00:00',
+      limits: serverLimits({
+        earliestStart: serverBound(
+          '2025-01-02T00:00:00',
+          back,
+          'Before the earliest start allowed (Jan 2, 2025)',
+        ),
+        latestEnd: serverBound('2025-01-03T00:00:00', forward, 'After today'),
+        line: 'Limit on this dashboard: from today, no future dates.',
       }),
-    };
-  });
+    },
+  );
   render(
     <Provider store={mockStore({})}>
       <DateFilterLabel
@@ -2236,9 +2518,7 @@ test('Enter from the Range type or a date picker, while valid or pending, moves 
   await waitFor(() =>
     expect(
       timeRangeRequests().some(
-        request =>
-          Array.isArray(request) &&
-          request[0].timeRange === '2025-01-01 : 2025-05-31',
+        request => request[0] === '2025-01-01 : 2025-05-31',
       ),
     ).toBe(true),
   );
@@ -3076,11 +3356,6 @@ test('a "range could not be checked" row describes the checked preset but does n
     .forEach(radio => expect(radio).not.toHaveAttribute('aria-invalid'));
 });
 
-const NO_VALID_RANGE_POLICY = policy({
-  max_look_back: rule(0, 'PT1H'),
-  max_look_forward: rule(0, 'PT1H'),
-});
-
 test('with no valid range, Custom marks no field invalid', async () => {
   renderPicker(
     '2025-05-01T00:00:00 : 2025-05-31T00:00:00',
@@ -3217,91 +3492,79 @@ test.each([
 });
 
 test('Custom calendars keep absolute limits before validation and after a reversed range', async () => {
-  const clock = SERVER['today : now'];
-  SERVER['today : now'] = ['2026-11-04T00:00:00', '2026-11-04T14:30:00'];
-  try {
-    renderPicker(
-      '2026-10-21T00:00:00 : 2026-11-04T00:00:00',
-      limitsOn(
-        policy({
-          max_span: rule(1, 'P1M'),
-          max_look_back: rule(2, 'P1M'),
-          max_look_forward: rule(0, 'P1D'),
-        }),
-      ),
+  renderPicker(
+    '2026-10-21T00:00:00 : 2026-11-04T00:00:00',
+    limitsOn(
+      policy({
+        max_span: rule(1, 'P1M'),
+        max_look_back: rule(2, 'P1M'),
+        max_look_forward: rule(0, 'P1D'),
+      }),
+    ),
+  );
+  await openPicker();
+  await waitForCheck();
+  const [start, end] = screen.getAllByPlaceholderText('Select date');
+  const release = holdDraft('2026-10-21T00:00:00 : 2026-10-14T00:00:00');
+  await userEvent.click(end);
+  await userEvent.type(end, '2026-10-14 00:00:00{Enter}', {
+    skipClick: true,
+    initialSelectionStart: 0,
+    initialSelectionEnd: (end as HTMLInputElement).value.length,
+  });
+  await userEvent.click(start);
+  const cell = (day: string) =>
+    document.querySelector(
+      `.ant-picker-dropdown:not(.ant-picker-dropdown-hidden) td[title="${day}"]`,
     );
-    await openPicker();
-    await waitForCheck();
-    const [start, end] = screen.getAllByPlaceholderText('Select date');
-    const release = holdDraft('2026-10-21T00:00:00 : 2026-10-14T00:00:00');
-    await userEvent.click(end);
-    await userEvent.type(end, '2026-10-14 00:00:00{Enter}', {
-      skipClick: true,
-      initialSelectionStart: 0,
-      initialSelectionEnd: (end as HTMLInputElement).value.length,
-    });
-    await userEvent.click(start);
-    const cell = (day: string) =>
-      document.querySelector(
-        `.ant-picker-dropdown:not(.ant-picker-dropdown-hidden) td[title="${day}"]`,
-      );
-    await waitFor(() =>
-      expect(cell('2026-09-30')).not.toHaveClass('ant-picker-cell-disabled'),
-    );
-    release();
-    await waitFor(() => expect(rowAlert()).toHaveTextContent(START_AFTER_END));
-    expect(cell('2026-09-30')).not.toHaveClass('ant-picker-cell-disabled');
-    await userEvent.type(start, '2026-10-01 00:00:00{Enter}', {
-      skipClick: true,
-      initialSelectionStart: 0,
-      initialSelectionEnd: (start as HTMLInputElement).value.length,
-    });
-    await userEvent.click(end);
-    await waitFor(() =>
-      expect(cell('2026-11-02')).not.toHaveClass('ant-picker-cell-disabled'),
-    );
-  } finally {
-    SERVER['today : now'] = clock;
-  }
+  await waitFor(() =>
+    expect(cell('2026-09-30')).not.toHaveClass('ant-picker-cell-disabled'),
+  );
+  release();
+  await waitFor(() => expect(rowAlert()).toHaveTextContent(START_AFTER_END));
+  expect(cell('2026-09-30')).not.toHaveClass('ant-picker-cell-disabled');
+  await userEvent.type(start, '2026-10-01 00:00:00{Enter}', {
+    skipClick: true,
+    initialSelectionStart: 0,
+    initialSelectionEnd: (start as HTMLInputElement).value.length,
+  });
+  await userEvent.click(end);
+  await waitFor(() =>
+    expect(cell('2026-11-02')).not.toHaveClass('ant-picker-cell-disabled'),
+  );
 }, 30000);
 
 test('Custom Start enables days on or after the edited exclusive End inside absolute limits', async () => {
-  const clock = SERVER['today : now'];
-  SERVER['today : now'] = ['2026-11-04T00:00:00', '2026-11-04T14:30:00'];
-  try {
-    renderPicker(
-      '2026-10-21T00:00:00 : 2026-11-04T00:00:00',
-      limitsOn(
-        policy({
-          max_span: rule(1, 'P1M'),
-          max_look_back: rule(2, 'P1M'),
-          max_look_forward: rule(0, 'P1D'),
-        }),
-      ),
+  renderPicker(
+    '2026-10-21T00:00:00 : 2026-11-04T00:00:00',
+    limitsOn(
+      policy({
+        max_span: rule(1, 'P1M'),
+        max_look_back: rule(2, 'P1M'),
+        max_look_forward: rule(0, 'P1D'),
+      }),
+    ),
+  );
+  await openPicker();
+  await waitForCheck();
+  const [start, end] = screen.getAllByPlaceholderText('Select date');
+  await userEvent.click(end);
+  await userEvent.type(end, '2026-10-13 00:00:00{Enter}', {
+    skipClick: true,
+    initialSelectionStart: 0,
+    initialSelectionEnd: (end as HTMLInputElement).value.length,
+  });
+  await userEvent.click(start);
+  const cell = (day: string) =>
+    document.querySelector(
+      `.ant-picker-dropdown:not(.ant-picker-dropdown-hidden) td[title="${day}"]`,
     );
-    await openPicker();
-    await waitForCheck();
-    const [start, end] = screen.getAllByPlaceholderText('Select date');
-    await userEvent.click(end);
-    await userEvent.type(end, '2026-10-13 00:00:00{Enter}', {
-      skipClick: true,
-      initialSelectionStart: 0,
-      initialSelectionEnd: (end as HTMLInputElement).value.length,
-    });
-    await userEvent.click(start);
-    const cell = (day: string) =>
-      document.querySelector(
-        `.ant-picker-dropdown:not(.ant-picker-dropdown-hidden) td[title="${day}"]`,
-      );
-    await waitFor(() =>
-      expect(cell('2026-10-13')).not.toHaveClass('ant-picker-cell-disabled'),
-    );
-    expect(cell('2026-10-12')).not.toHaveClass('ant-picker-cell-disabled');
-    for (const day of ['2026-11-01', '2026-11-02', '2026-11-03']) {
-      expect(cell(day)).not.toHaveClass('ant-picker-cell-disabled');
-    }
-  } finally {
-    SERVER['today : now'] = clock;
+  await waitFor(() =>
+    expect(cell('2026-10-13')).not.toHaveClass('ant-picker-cell-disabled'),
+  );
+  expect(cell('2026-10-12')).not.toHaveClass('ant-picker-cell-disabled');
+  for (const day of ['2026-11-01', '2026-11-02', '2026-11-03']) {
+    expect(cell(day)).not.toHaveClass('ant-picker-cell-disabled');
   }
 }, 30000);
 

@@ -91,7 +91,7 @@ import { RunQueryButton } from './RunQueryButton';
 import { CONTROL_SECTIONS_ID, Operators } from '../constants';
 import { Clauses } from './controls/FilterControl/types';
 import { presetOptions } from './controls/DateFilterControl/components/limitFields';
-import { EffectiveLimits, parseServerDate } from 'src/utils/timeRangeLimits';
+import { DayLimits, parseServerDate } from 'src/utils/timeRangeLimits';
 import { useDefaultTimeFilter } from './controls/DateFilterControl/utils';
 import StashFormDataContainer from './StashFormDataContainer';
 
@@ -650,12 +650,15 @@ export const ControlPanelsContainer = (props: ControlPanelsContainerProps) => {
   }, [optionReasons, timeCompare, timeCompareB]);
 
   const earliestStart = props.exploreState.timeRangeCheck?.earliestStart;
-  const offsetDayLimits = useMemo((): EffectiveLimits | undefined => {
+  const offsetDayLimits = useMemo((): DayLimits | undefined => {
     const value = earliestStart ? parseServerDate(earliestStart.value) : null;
     return earliestStart && value
       ? {
-          maxSpan: [],
-          earliestStart: { value, limit: earliestStart.limit },
+          earliestStart: {
+            value,
+            limit: earliestStart.limit,
+            dayReason: earliestStart.dayReason,
+          },
           latestEnd: null,
         }
       : undefined;

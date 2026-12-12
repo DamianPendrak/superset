@@ -18,7 +18,7 @@
  */
 import fetchMock from 'fetch-mock';
 import rison from 'rison';
-import { Preset, type Policy } from '@superset-ui/core';
+import { Preset, type Level, type Policy, type Rule } from '@superset-ui/core';
 import chartQueries from 'spec/fixtures/mockChartQueries';
 import {
   dashboardLayout,
@@ -27,6 +27,17 @@ import {
 import mockDatasource from 'spec/fixtures/mockDatasource';
 import { buildNativeFilter } from 'spec/fixtures/mockNativeFilters';
 import reducerIndex from 'spec/helpers/reducerIndex';
+import {
+  CHECK_URL,
+  mockTimeRangeCheck,
+  type RangeAnswer,
+  serverBound,
+  serverLimit,
+  serverLimits,
+  spanFailure,
+  unboundedFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
+import type { ServerLimit, ServerLimits } from 'src/utils/timeRangeLimits';
 import type { RootState } from 'src/dashboard/types';
 import {
   act,
@@ -61,6 +72,7 @@ export class MainPreset extends Preset {
 
 export const LIMITS = 'glob:*/api/v1/dashboard/1/time_range_limits/';
 export const TIME_RANGE = 'glob:*/api/v1/time_range/*';
+export { CHECK_URL };
 export const CHART_DATA = 'glob:*/api/v1/chart/data*';
 export const LIMITS_FAILED =
   'Time range limits could not be loaded. Queries are paused to protect the database.';
@@ -92,6 +104,187 @@ export const SERVER: Record<string, [string, string]> = {
   'No filter': ['', ''],
   '2025-01-01 : ': ['2025-01-01T00:00:00', ''],
 };
+
+const ruleKey = ({ quantity, time_grain: timeGrain }: NonNullable<Rule>) =>
+  `${quantity} ${timeGrain}`;
+
+/*
+ * Each max span rule of these tests as the server words it, strictest first,
+ * with the length the server gives each range of SERVER that breaks it.
+ * None of these ranges breaks POLICY_A's look-back or look-forward.
+ */
+const SPANS: [string, { label: string; breaks: Record<string, string> }][] = [
+  [
+    '7 P1D',
+    {
+      label: '7 days',
+      breaks: {
+        'Last month': '31 days',
+        'Last quarter': '92 days',
+        'Last year': '365 days',
+      },
+    },
+  ],
+  [
+    '4 P1W',
+    {
+      label: '4 weeks',
+      breaks: {
+        'Last month': '5 weeks',
+        'Last quarter': '14 weeks',
+        'Last year': '53 weeks',
+      },
+    },
+  ],
+  [
+    '90 P1D',
+    {
+      label: '90 days',
+      breaks: { 'Last quarter': '92 days', 'Last year': '365 days' },
+    },
+  ],
+  ['3 P1M', { label: '3 months', breaks: { 'Last year': '12 months' } }],
+];
+
+const LOOK_BACKS: Record<
+  string,
+  { label: string; part: string; earliest: string }
+> = {
+  '13 P1M': {
+    label: '13 months',
+    part: 'within the last 13 months',
+    earliest: 'Apr 30, 2024',
+  },
+};
+
+const LOOK_FORWARDS: Record<string, { label: string; part: string }> = {
+  '0 P1D': { label: '0 days', part: 'no future dates' },
+};
+
+const SOURCE_SENTENCE: Record<Level['source'], string> = {
+  global: 'Admin limit',
+  dataset: 'Limit on this dataset',
+  dashboard: 'Limit on this dashboard',
+};
+
+/** The binding max span of `levels`, as the server resolves it at today. */
+function bindingSpan(levels: Level[]): ServerLimit | null {
+  const set = levels.flatMap(level =>
+    level.policy?.max_span
+      ? [{ key: ruleKey(level.policy.max_span), level }]
+      : [],
+  );
+  const found = SPANS.find(([key]) => set.some(item => item.key === key));
+  if (!found) {
+    return null;
+  }
+  const [key, { label }] = found;
+  const { level } = set.find(item => item.key === key)!;
+  const { quantity, time_grain: timeGrain } = level.policy!.max_span!;
+  return serverLimit(quantity, timeGrain, label, level.source);
+}
+
+/** The limits the server resolves for `levels`, worded at today. */
+export function limitsFor(levels: Level[]): ServerLimits {
+  const span = bindingSpan(levels);
+  const parts: [Level['source'], string][] = span
+    ? [[span.source, `up to ${span.label}`]]
+    : [];
+  let earliestStart: ServerLimits['earliest_start'] = null;
+  let latestEnd: ServerLimits['latest_end'] = null;
+  levels.forEach(({ source, policy: levelPolicy }) => {
+    const back = levelPolicy?.max_look_back;
+    const lookBack = back && LOOK_BACKS[ruleKey(back)];
+    if (back && lookBack) {
+      earliestStart = serverBound(
+        '2024-04-30T00:00:00',
+        serverLimit(back.quantity, back.time_grain, lookBack.label, source),
+        `Before the earliest start allowed (${lookBack.earliest})`,
+      );
+      parts.push([source, lookBack.part]);
+    }
+    const forward = levelPolicy?.max_look_forward;
+    const lookForward = forward && LOOK_FORWARDS[ruleKey(forward)];
+    if (forward && lookForward) {
+      latestEnd = serverBound(
+        '2025-06-01T00:00:00',
+        serverLimit(
+          forward.quantity,
+          forward.time_grain,
+          lookForward.label,
+          source,
+        ),
+        'After today',
+      );
+      parts.push([source, lookForward.part]);
+    }
+  });
+  const text = parts.map(([, part]) => part).join(', ');
+  const sources = new Set(parts.map(([source]) => source));
+  let line = '';
+  if (sources.size === 1) {
+    line = `${SOURCE_SENTENCE[parts[0][0]]}: ${text}.`;
+  } else if (sources.size > 1) {
+    line = `Time range limit: ${text}.`;
+  }
+  return serverLimits({
+    maxSpan: levels.flatMap(({ source, policy: levelPolicy }) => {
+      const maxSpan = levelPolicy?.max_span;
+      const known = maxSpan && SPANS.find(([key]) => key === ruleKey(maxSpan));
+      return maxSpan && known
+        ? [
+            serverLimit(
+              maxSpan.quantity,
+              maxSpan.time_grain,
+              known[1].label,
+              source,
+            ),
+          ]
+        : [];
+    }),
+    earliestStart,
+    latestEnd,
+    span: span && { limit: span, start: '2025-02-28T00:00:00' },
+    parts: text,
+    line,
+    dashboardLine: text ? `Limit on this dashboard: ${text}` : '',
+  });
+}
+
+/** The server's verdict on `timeRange` under `levels`. */
+export function answerFor(timeRange: string, levels: Level[]): RangeAnswer {
+  const [since, until] = SERVER[timeRange] ?? ['', ''];
+  const range = { since: since || null, until: until || null };
+  const limits = limitsFor(levels);
+  const text = {
+    span: limits.span,
+    parts: limits.parts,
+    line: limits.line,
+    dashboardLine: limits.dashboard_line,
+  };
+  if (!limits.parts) {
+    return { ...range, ...text };
+  }
+  if (!range.since || !range.until) {
+    return {
+      ...range,
+      ...text,
+      failures: [
+        range.since
+          ? unboundedFailure('An end date is required.', { field: 'end' })
+          : unboundedFailure(),
+      ],
+    };
+  }
+  const span = bindingSpan(levels);
+  const length =
+    span && SPANS.find(([key]) => key === ruleKey(span))?.[1].breaks[timeRange];
+  return {
+    ...range,
+    ...text,
+    failures: span && length ? [spanFailure(span, length)] : [],
+  };
+}
 
 export const rule = (quantity: number, timeGrain: string) => ({
   quantity,
@@ -140,19 +333,14 @@ export const setLimitsAnswer = (answer: unknown) => {
   limitsAnswer = answer;
 };
 
+/** `/api/v1/time_range/` for the picker's own range text. */
 export function mockTimeRange() {
-  fetchMock.get(TIME_RANGE, async ({ url }: { url: string }) => {
+  fetchMock.get(TIME_RANGE, ({ url }: { url: string }) => {
     const request = rison.decode(new URL(url).searchParams.get('q')!) as
       | string
       | { timeRange: string }[];
     const items =
       typeof request === 'string' ? [{ timeRange: request }] : request;
-    const delay = Math.max(0, ...items.map(i => delays[i.timeRange] ?? 0));
-    if (delay) {
-      delayedPending += 1;
-      await new Promise(done => setTimeout(done, delay));
-      delayedPending -= 1;
-    }
     return {
       result: items.map(({ timeRange }) => {
         const [since, until] = SERVER[timeRange] ?? ['', ''];
@@ -161,6 +349,26 @@ export function mockTimeRange() {
     };
   });
 }
+
+/** The server's limits check, answered as `answerFor` says, after `delays`. */
+export function mockCheck() {
+  mockTimeRangeCheck(answerFor, {
+    limitsFor,
+    delayFor: timeRanges => {
+      const delay = Math.max(0, ...timeRanges.map(range => delays[range] ?? 0));
+      if (delay) {
+        delayedPending += 1;
+        setTimeout(() => {
+          delayedPending -= 1;
+        }, delay);
+      }
+      return delay;
+    },
+  });
+}
+
+/** The time range check calls sent so far. */
+export const checkCalls = () => fetchMock.callHistory.calls(CHECK_URL);
 
 export const datasetResult = {
   id: 1,
@@ -187,6 +395,7 @@ export function mockServer({
   limitsAnswer = limits;
   fetchMock.get(LIMITS, () => limitsAnswer as object);
   mockTimeRange();
+  mockCheck();
   fetchMock.get('glob:*/api/v1/dataset/1*', datasetResult);
   if (secondDataset) {
     // A new filter starts on the fixtures' most used dataset, 7.

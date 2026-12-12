@@ -23,7 +23,6 @@ import { Alert } from '@apache-superset/core/components';
 import {
   NO_TIME_RANGE,
   SEPARATOR,
-  fetchTimeRangeList,
   formatResolvedTimeRange,
   type Level,
   type TimeRangeLimits,
@@ -32,10 +31,9 @@ import type { RefSelectProps } from '@superset-ui/core/components/Select/types';
 import { Constants } from '@superset-ui/core/components';
 import { useDebouncedEffect } from 'src/explore/exploreUtils';
 import {
-  LIMIT_REQUEST_OPTIONS,
   LimitCheck,
-  allFailures,
   checkTimeRange,
+  checkTimeRanges,
   describeFailure,
   describeFirstFailure,
   describeLimits,
@@ -43,8 +41,6 @@ import {
   hasLimits,
   isEndDayDisabled,
   isStartDayDisabled,
-  limitsFor,
-  parseServerDate,
 } from 'src/utils/timeRangeLimits';
 import { FrameLimits, FrameType } from './types';
 import {
@@ -75,32 +71,23 @@ async function presetReasons(
   onDashboard: boolean,
   withDates: (value: string) => boolean,
 ): Promise<Record<string, string | undefined> | undefined> {
-  const result = await fetchTimeRangeList(values, LIMIT_REQUEST_OPTIONS);
-  if ('error' in result) {
-    return undefined;
-  }
-  const limits = limitsFor(
-    levels,
-    parseServerDate(result.today),
-    parseServerDate(result.now),
-  );
-  if (!limits || 'unavailable' in limits) {
+  const checks = await checkTimeRanges(values, levels);
+  if (checks.some(check => check.status !== 'checked')) {
     return undefined;
   }
   return Object.fromEntries(
-    values.map((value, index) => {
-      const since = parseServerDate(result.ranges[index].since);
-      const until = parseServerDate(result.ranges[index].until);
-      const failures = allFailures({ since, until }, limits);
-      return [
-        value,
-        describeFirstFailure(
-          failures,
-          onDashboard,
-          since && until && withDates(value) ? { since, until } : undefined,
-        ),
-      ];
-    }),
+    checks.map(check => [
+      check.timeRange,
+      check.status === 'checked'
+        ? describeFirstFailure(
+            check.failures,
+            onDashboard,
+            !!check.range.since &&
+              !!check.range.until &&
+              withDates(check.timeRange),
+          )
+        : undefined,
+    ]),
   );
 }
 
@@ -440,11 +427,7 @@ export function useDateFilterLimitsView({
   const limitLine =
     limitsOn && shownLimits
       ? describeLimits(
-          shownLimits.limits,
-          !draftPending && checked
-            ? parseServerDate(checked.range.until)
-            : null,
-          shownLimits.today,
+          !draftPending && checked ? checked.rangeLimits : shownLimits.limits,
           limits?.timezone,
           onDashboard,
         )

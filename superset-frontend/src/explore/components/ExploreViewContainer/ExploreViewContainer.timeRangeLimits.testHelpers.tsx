@@ -44,6 +44,16 @@ import type { ExploreTimeRangeLimits } from 'src/explore/actions/timeRangeLimits
 import type { ExploreState } from 'src/explore/reducers/exploreReducer';
 import type { ChartState } from 'src/explore/types';
 import * as unsavedChangesPrompt from 'src/hooks/useUnsavedChangesPrompt';
+import type {
+  ChartRangesAnswer,
+  ServerBound,
+  ServerFailure,
+} from 'src/utils/timeRangeLimits';
+import {
+  serverLimit,
+  spanFailure,
+  unboundedFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
 import ExploreViewContainer from '.';
 
 export const mockIsFeatureEnabled = isFeatureEnabled as jest.Mock;
@@ -81,17 +91,35 @@ export const NOW = {
   timezone: 'UTC',
 };
 
+/** The server's judgement of one chart, as `chart_ranges` sends it. */
+export type ChartJudgement = NonNullable<
+  Extract<ChartRangesAnswer, { status: 'ok' }>['judgement']
+>;
+
+/**
+ * The ranges the server reads off the chart request, each with the failures
+ * the server judges it to have (none by default).
+ */
 export type Answer = {
   since: string | null;
   until: string | null;
+  time_offset?: string | null;
   source?: object[] | null;
+  failures?: ServerFailure[];
 }[];
+
+// The span rule of `SPAN_30` as the server describes it.
+export const DAYS_30 = serverLimit(30, 'P1D', '30 days');
 
 export const LAST_WEEK: Answer = [
   { since: '2025-05-24T00:00:00', until: '2025-05-31T00:00:00' },
 ];
 export const LAST_45_DAYS: Answer = [
-  { since: '2025-04-16T00:00:00', until: '2025-05-31T00:00:00' },
+  {
+    since: '2025-04-16T00:00:00',
+    until: '2025-05-31T00:00:00',
+    failures: [spanFailure(DAYS_30, '45 days')],
+  },
 ];
 
 // What the mocked server answers; each test file resets it before each test.
@@ -99,6 +127,47 @@ export const server = {
   answer: LAST_WEEK,
   dashboardId: null as number | null,
   datasetId: 1,
+  earliestStart: null as ServerBound | null,
+};
+
+const DEFAULT_SOURCE = [{ kind: 'adhoc_filter', query_index: 0, index: 0 }];
+
+/** The ranges of an answer as the server sends them, without the failures. */
+export const answerRanges = (ranges: Answer) =>
+  ranges.map(({ failures: _failures, ...item }) => ({
+    time_offset: null,
+    source: DEFAULT_SOURCE,
+    ...item,
+  }));
+
+/**
+ * The judgement the server sends with `ranges`: each range's failures with
+ * the range, `unbounded` when the first failure is an open range at both
+ * ends, `invalid` for any other failure.
+ */
+export const judgementOf = (
+  ranges: Answer,
+  earliestStart: ServerBound | null = server.earliestStart,
+): ChartJudgement => {
+  const failures = ranges.flatMap(({ failures: rangeFailures = [], ...item }) =>
+    rangeFailures.map(failure => ({
+      ...failure,
+      range: {
+        time_offset: null,
+        source: DEFAULT_SOURCE,
+        ...item,
+      } as ChartJudgement['failures'][number]['range'],
+    })),
+  );
+  const [first] = failures;
+  const status = !first
+    ? 'valid'
+    : first.reason === 'UNBOUNDED_RANGE' &&
+        first.range.since === null &&
+        first.range.until === null
+      ? 'unbounded'
+      : 'invalid';
+  return { status, failures, earliest_start: earliestStart };
 };
 
 export const chartRangesAnswer = (ranges: Answer) => ({
@@ -108,13 +177,10 @@ export const chartRangesAnswer = (ranges: Answer) => ({
       {
         key: 'explore',
         status: 'ok',
-        ranges: ranges.map(item => ({
-          time_offset: null,
-          source: [{ kind: 'adhoc_filter', query_index: 0, index: 0 }],
-          ...item,
-        })),
+        ranges: answerRanges(ranges),
         dataset_id: server.datasetId,
         dashboard_id: server.dashboardId,
+        judgement: judgementOf(ranges),
       },
     ],
   },
@@ -275,6 +341,7 @@ export function resetServer() {
   server.answer = LAST_WEEK;
   server.dashboardId = null;
   server.datasetId = 1;
+  server.earliestStart = null;
   mockIsFeatureEnabled.mockImplementation(
     flag => flag === FeatureFlag.TimeRangeLimits,
   );
@@ -291,9 +358,16 @@ export const RENDERED = [
   { data: [{ a: 1 }], colnames: ['a'], coltypes: [0], is_cached: true },
 ];
 
-export const OPEN_RANGE: Answer = [{ since: null, until: null, source: null }];
 export const OPEN_TEXT =
   'Choose a start and an end date. Time range limits are on.';
+export const OPEN_RANGE: Answer = [
+  {
+    since: null,
+    until: null,
+    source: null,
+    failures: [unboundedFailure(OPEN_TEXT)],
+  },
+];
 
 // a chart type with control panel sections, for the focus moves.
 export const SECTIONS = 'guarded_sections' as VizType;

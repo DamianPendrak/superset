@@ -4350,6 +4350,8 @@ def test_dashboard_payload_is_unchanged_for_other_users(
     assert set(payload) == GUEST_KEYS | {
         "global_revision",
         "effective",
+        "effective_labels",
+        "global_labels",
         "needs_review",
         "eligible_time_grains",
         "time_grain_labels",
@@ -4358,8 +4360,24 @@ def test_dashboard_payload_is_unchanged_for_other_users(
     assert payload["dashboard"]["max_span"] == {"quantity": 120, "time_grain": "P1D"}
     assert payload["datasets"][0]["policy"]["max_span"]["quantity"] == 180
     assert payload["needs_review"] == [
-        {"rule": "max_span", "reason": "LOOSER_THAN_GLOBAL"}
+        {
+            "rule": "max_span",
+            "reason": "LOOSER_THAN_GLOBAL",
+            "global_applies": True,
+            "global_label": "90 days",
+            "level_label": "120 days",
+        }
     ]
+    assert payload["effective_labels"] == {
+        "max_span": "90 days",
+        "max_look_back": "No limit",
+        "max_look_forward": "No limit",
+    }
+    assert payload["global_labels"] == {
+        "max_span": "90 days",
+        "max_look_back": None,
+        "max_look_forward": None,
+    }
 
 
 @pytest.mark.parametrize(
