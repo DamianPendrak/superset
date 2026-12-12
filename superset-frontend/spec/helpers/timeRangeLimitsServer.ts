@@ -73,7 +73,7 @@ export const serverBound = (
 ): ServerBound => ({ value, limit, day_reason: dayReason });
 
 /** The limits in words; `line` and `dashboardLine` default to empty. */
-export const limitText = ({
+const limitText = ({
   span = null,
   parts = '',
   line = '',
@@ -121,47 +121,44 @@ export const serverFailure = (
   ...failure,
 });
 
-export const spanFailure = (
-  limit: ServerLimit,
-  length: string,
-  extra: Partial<ServerFailure> = {},
-): ServerFailure =>
-  serverFailure({
-    reason: 'MAX_SPAN_EXCEEDED',
-    rule: 'max_span',
-    limit,
-    length,
-    message: `Range can't be longer than ${limit.label}. This one is ${length}.`,
-    ...extra,
-  });
+/** A rule's failure from its limit and the length, start or end it names. */
+const ruleFailure =
+  (
+    failure: Pick<ServerFailure, 'reason' | 'rule' | 'field'>,
+    message: (value: string, limit: ServerLimit) => string,
+  ) =>
+  (
+    limit: ServerLimit,
+    value: string,
+    extra: Partial<ServerFailure> = {},
+  ): ServerFailure =>
+    serverFailure({
+      ...failure,
+      limit,
+      length: failure.rule === 'max_span' ? value : null,
+      message: message(value, limit),
+      ...extra,
+    });
 
-export const lookBackFailure = (
-  limit: ServerLimit,
-  start: string,
-  extra: Partial<ServerFailure> = {},
-): ServerFailure =>
-  serverFailure({
-    reason: 'MAX_LOOK_BACK_EXCEEDED',
-    rule: 'max_look_back',
-    field: 'start',
-    limit,
-    message: `Start can't be earlier than ${start}.`,
-    ...extra,
-  });
+export const spanFailure = ruleFailure(
+  { reason: 'MAX_SPAN_EXCEEDED', rule: 'max_span', field: 'range' },
+  (length, { label }) =>
+    `Range can't be longer than ${label}. This one is ${length}.`,
+);
 
-export const lookForwardFailure = (
-  limit: ServerLimit,
-  end: string,
-  extra: Partial<ServerFailure> = {},
-): ServerFailure =>
-  serverFailure({
+export const lookBackFailure = ruleFailure(
+  { reason: 'MAX_LOOK_BACK_EXCEEDED', rule: 'max_look_back', field: 'start' },
+  start => `Start can't be earlier than ${start}.`,
+);
+
+export const lookForwardFailure = ruleFailure(
+  {
     reason: 'MAX_LOOK_FORWARD_EXCEEDED',
     rule: 'max_look_forward',
     field: 'end',
-    limit,
-    message: `End can't be later than ${end}.`,
-    ...extra,
-  });
+  },
+  end => `End can't be later than ${end}.`,
+);
 
 export const unboundedFailure = (
   message = 'Choose a start and an end date. Time range limits are on.',

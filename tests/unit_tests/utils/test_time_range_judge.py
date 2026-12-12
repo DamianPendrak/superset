@@ -69,1173 +69,583 @@ def _resolve(levels: list[tuple[str, Any]], now: str) -> Any:
     )
 
 
-# Levels in level order (global, dataset, dashboard), the server's now, the
-# resolved since and until, the options, and the expected first outcome.
-JUDGE_CASES = [
-    pytest.param(
-        [("global", P(span=(90, "P1D")))],
-        "2026-04-01T12:00:00",
-        "2026-01-01T00:00:00",
-        "2026-04-01T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="whole unit rounding day exactly limit",
-    ),
-    pytest.param(
-        [("global", P(span=(90, "P1D")))],
-        "2026-04-01T12:00:00",
-        "2026-01-01T00:00:00",
-        "2026-04-01T00:00:01",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 90, "time_grain": "P1D"},
-            "message": "Range can't be longer than 90 days. This one is 91 days.",
-        },
-        id="whole unit rounding day plus one second",
-    ),
-    pytest.param(
-        [("global", P(span=(6, "PT1H")))],
-        "2026-04-01T12:00:00",
-        "2026-01-01T00:00:00",
-        "2026-01-01T06:00:00",
-        {},
-        {"outcome": "pass"},
-        id="whole unit rounding hour exactly limit",
-    ),
-    pytest.param(
-        [("global", P(span=(6, "PT1H")))],
-        "2026-04-01T12:00:00",
-        "2026-01-01T00:00:00",
-        "2026-01-01T06:00:01",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 6, "time_grain": "PT1H"},
-            "message": "Range can't be longer than 6 hours. This one is 7 hours.",
-        },
-        id="whole unit rounding hour plus one second",
-    ),
-    pytest.param(
-        [("global", P(span=(15, "PT1M")))],
-        "2026-04-01T12:00:00",
-        "2026-01-01T00:00:00",
-        "2026-01-01T00:15:00",
-        {},
-        {"outcome": "pass"},
-        id="whole unit rounding minute exactly limit",
-    ),
-    pytest.param(
-        [("global", P(span=(15, "PT1M")))],
-        "2026-04-01T12:00:00",
-        "2026-01-01T00:00:00",
-        "2026-01-01T00:15:01",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 15, "time_grain": "PT1M"},
-            "message": "Range can't be longer than 15 minutes. This one is 16 minutes.",
-        },
-        id="whole unit rounding minute plus one second",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1M")))],
-        "2026-04-01T12:00:00",
-        "2026-02-28T00:00:00",
-        "2026-03-31T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="whole unit rounding month end exactly limit",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1M")))],
-        "2026-04-01T12:00:00",
-        "2026-02-28T00:00:00",
-        "2026-03-31T00:00:01",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1M"},
-            "message": "Range can't be longer than 1 month. This one is 2 months.",
-        },
-        id="whole unit rounding month end plus one second",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1Y")))],
-        "2026-04-01T12:00:00",
-        "2024-02-28T00:00:00",
-        "2025-02-28T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="whole unit rounding leap year exactly limit",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1Y")))],
-        "2026-04-01T12:00:00",
-        "2024-02-28T00:00:00",
-        "2025-02-28T00:00:01",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1Y"},
-            "message": "Range can't be longer than 1 year. This one is 2 years.",
-        },
-        id="whole unit rounding leap year plus one second",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1D")))],
-        "2026-04-01T12:00:00",
-        "2026-03-29T00:00:00",
-        "2026-03-30T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="whole unit rounding DST day wall clock exactly limit",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1D")))],
-        "2026-04-01T12:00:00",
-        "2026-03-29T00:00:00",
-        "2026-03-30T00:00:01",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1D"},
-            "message": "Range can't be longer than 1 day. This one is 2 days.",
-        },
-        id="whole unit rounding DST day wall clock plus one second",
-    ),
-    pytest.param(
-        [("global", P(span=(3, "P1M"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2025-02-28T00:00:00",
-        "2025-05-31T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="Last 3 months",
-    ),
-    pytest.param(
-        [("global", P(span=(3, "P1M"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2024-02-28T00:00:00",
-        "2024-05-31T00:00:00",
-        {"time_offset": "1 year ago"},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 3, "time_grain": "P1M"},
-            "message": (
-                'Time comparison "1 year ago": Range can\'t be longer than 3 months. '
-                "This one is 4 months."
-            ),
-        },
-        id="Last 3 months, 1 year ago",
-    ),
-    pytest.param(
-        [("global", P(span=(3, "P1M"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2025-04-01T00:00:00",
-        "2025-07-01T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_FORWARD_EXCEEDED",
-            "rule": "max_look_forward",
-            "source": "global",
-            "limit": {"quantity": 0, "time_grain": "P1D"},
-            "message": "End can't be later than today.",
-        },
-        id="Current quarter",
-    ),
-    pytest.param(
-        [("global", P(span=(3, "P1M"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2025-01-01T00:00:00",
-        "2025-04-01T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="previous calendar quarter",
-    ),
-    pytest.param(
-        [("global", P(back=(6, "PT1H")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T08:30:00",
-        "2025-05-31T14:30:00",
-        {},
-        {"outcome": "pass"},
-        id="sub-day 08:30:00",
-    ),
-    pytest.param(
-        [("global", P(back=(6, "PT1H")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T08:29:59",
-        "2025-05-31T14:30:00",
-        {},
-        {"outcome": "pass"},
-        id="sub-day 08:29:59",
-    ),
-    pytest.param(
-        [("global", P(back=(6, "PT1H")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T08:29:58",
-        "2025-05-31T14:30:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 6, "time_grain": "PT1H"},
-            "message": "Start can't be earlier than May 31, 2025 08:30 (6 hours ago).",
-        },
-        id="sub-day 08:29:58",
-    ),
-    pytest.param(
-        [
-            ("global", P(back=(13, "P1M"))),
-            ("dataset", P(back=(13, "P1M"))),
-            ("dashboard", P(back=(13, "P1M"))),
-        ],
-        "2025-05-31T14:30:00",
-        "2023-01-01T00:00:00",
-        "2025-05-01T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 13, "time_grain": "P1M"},
-            "message": "Start can't be earlier than Apr 30, 2024 (13 months ago).",
-        },
-        id="tie 3 x 13 x P1M",
-    ),
-    pytest.param(
-        [("global", P(back=(12, "P1M"))), ("dashboard", P(back=(1, "P1Y")))],
-        "2025-05-31T14:30:00",
-        "2023-01-01T00:00:00",
-        "2025-05-01T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 12, "time_grain": "P1M"},
-            "message": "Start can't be earlier than May 31, 2024 (12 months ago).",
-        },
-        id="12 x P1M vs 1 x P1Y",
-    ),
-    pytest.param(
-        [
-            ("global", P(back=(13, "P1M"))),
-            ("dataset", P(back=(6, "P1M"))),
-            ("dashboard", P(back=(13, "P1M"))),
-        ],
-        "2025-05-31T14:30:00",
-        "2023-01-01T00:00:00",
-        "2025-05-01T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "dataset",
-            "limit": {"quantity": 6, "time_grain": "P1M"},
-            "message": "Start can't be earlier than Nov 30, 2024 (6 months ago).",
-        },
-        id="dataset 6 x P1M",
-    ),
-    pytest.param(
-        [("global", P(span=(90, "P1D"))), ("dashboard", P(span=(3, "P1M")))],
-        "2025-05-31T14:30:00",
-        "2025-02-28T00:00:00",
-        "2025-05-31T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 90, "time_grain": "P1D"},
-            "message": "Range can't be longer than 90 days. This one is 92 days.",
-        },
-        id="spans 90 x P1D + 3 x P1M",
-    ),
-    pytest.param(
-        [("global", P(back=(3, "P1M")))],
-        "2025-05-31T14:30:00",
-        "2025-02-27T00:00:00",
-        "2025-03-01T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 3, "time_grain": "P1M"},
-            "message": "Start can't be earlier than Feb 28, 2025 (3 months ago).",
-        },
-        id="3 months back, May 31",
-    ),
-    pytest.param(
-        [("global", P(back=(1, "P1Y")))],
-        "2024-02-29T10:00:00",
-        "2023-02-27T00:00:00",
-        "2023-03-01T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1Y"},
-            "message": "Start can't be earlier than Feb 28, 2023 (1 year ago).",
-        },
-        id="1 year back, Feb 29",
-    ),
-    pytest.param(
-        [("global", P(span=(3, "P1M"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2025-05-01T00:00:00",
-        None,
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "UNBOUNDED_RANGE",
-            "rule": None,
-            "source": None,
-            "limit": None,
-            "message": "An end date is required.",
-        },
-        id="open end",
-    ),
-    pytest.param(
-        [("global", P(span=(3, "P1M"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2025-05-01T00:00:00",
-        None,
-        {"dashboard_id": 7},
-        {
-            "outcome": "failure",
-            "reason_code": "UNBOUNDED_RANGE",
-            "rule": None,
-            "source": None,
-            "limit": None,
-            "message": (
-                "This chart requires a bounded time range. Ask a dashboard editor to "
-                "add or scope a time range filter."
-            ),
-        },
-        id="open end + dashboard",
-    ),
-    pytest.param(
-        [("global", P(span=(3, "P1M"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        None,
-        None,
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "UNBOUNDED_RANGE",
-            "rule": None,
-            "source": None,
-            "limit": None,
-            "message": "Choose a start and an end date. Time range limits are on.",
-        },
-        id="No filter",
-    ),
-    pytest.param(
-        [("global", P(back=(0, "PT1H"))), ("dashboard", P(forward=(0, "PT1H")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T10:00:00",
-        "2025-05-31T12:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "NO_VALID_RANGE",
-            "rule": None,
-            "source": None,
-            "limit": None,
-            "message": (
-                "No time range fits the limits: the earliest start (now) is not "
-                "before the latest end (now). Ask an editor or admin to fix the "
-                "limits."
-            ),
-        },
-        id="NO_VALID closed",
-    ),
-    pytest.param(
-        [("global", P(back=(0, "PT1H"))), ("dashboard", P(forward=(0, "PT1H")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T10:00:00",
-        None,
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "NO_VALID_RANGE",
-            "rule": None,
-            "source": None,
-            "limit": None,
-            "message": (
-                "No time range fits the limits: the earliest start (now) is not "
-                "before the latest end (now). Ask an editor or admin to fix the "
-                "limits."
-            ),
-        },
-        id="NO_VALID open end",
-    ),
-    pytest.param(
-        [("global", P(back=(0, "PT1H"))), ("dashboard", P(forward=(0, "PT1H")))],
-        "2025-05-31T14:30:00",
-        None,
-        None,
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "NO_VALID_RANGE",
-            "rule": None,
-            "source": None,
-            "limit": None,
-            "message": (
-                "No time range fits the limits: the earliest start (now) is not "
-                "before the latest end (now). Ask an editor or admin to fix the "
-                "limits."
-            ),
-        },
-        id="NO_VALID No filter",
-    ),
-    pytest.param(
-        [("global", P(span=(3, "P1M"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2025-05-02T00:00:00",
-        "2025-05-01T00:00:00",
-        {},
-        {"outcome": "since_after_until"},
-        id="start after end (resolved dates swapped)",
-    ),
-    pytest.param(
-        [("global", P()), ("dataset", P()), ("dashboard", P())],
-        "2025-05-31T14:30:00",
-        None,
-        None,
-        {},
-        {"outcome": "no_limits"},
-        id="no limits, No filter",
-    ),
-    pytest.param(
-        [("global", P(back=(1, "PT0.5H")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T13:00:00",
-        "2025-05-31T14:30:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "PT0.5H"},
-            "message": (
-                "Start can't be earlier than May 31, 2025 14:00 (30 minutes ago)."
-            ),
-        },
-        id="PT0.5H look-back",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P0.25Y")))],
-        "2025-05-31T14:30:00",
-        "2024-02-28T00:00:00",
-        "2024-05-31T00:00:00",
-        {"time_offset": "1 year ago"},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P0.25Y"},
-            "message": (
-                'Time comparison "1 year ago": Range can\'t be longer than 1 quarter.'
-                " This one is 2 quarters."
-            ),
-        },
-        id="P0.25Y span, 1 year ago",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P3M")))],
-        "2025-05-31T14:30:00",
-        "2025-01-01T00:00:00",
-        "2025-05-31T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P3M"},
-            "message": "Range can't be longer than 1 quarter. This one is 2 quarters.",
-        },
-        id="P3M span",
-    ),
-    pytest.param(
-        [("global", P(back=(2, "P3M")))],
-        "2025-05-31T14:30:00",
-        "2024-11-01T00:00:00",
-        "2025-05-31T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 2, "time_grain": "P3M"},
-            "message": "Start can't be earlier than Nov 30, 2024 (2 quarters ago).",
-        },
-        id="P3M look-back x 2",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1Q")))],
-        "2025-05-31T14:30:00",
-        "2025-02-28T00:00:00",
-        "2025-05-31T00:00:00",
-        {},
-        {"outcome": "invalid_policy"},
-        id="unknown grain P1Q",
-    ),
-    pytest.param(
-        [("global", P(back=(3, "P1M")))],
-        "2025-05-31T14:30:00",
-        "2025-02-28T00:00:00",
-        "2025-05-31T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="month end, 3 months back passes at the clamped bound",
-    ),
-    pytest.param(
-        [("global", P(back=(1, "P1Y")))],
-        "2024-02-29T10:00:00",
-        "2023-02-28T00:00:00",
-        "2024-02-29T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="leap day, 1 year back passes at the clamped bound",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1M")))],
-        "2025-05-31T14:30:00",
-        "2025-02-28T00:00:00",
-        "2025-03-31T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="month end, 1 month span from Mar 31",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1M")))],
-        "2025-05-31T14:30:00",
-        "2025-02-27T00:00:00",
-        "2025-03-31T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1M"},
-            "message": "Range can't be longer than 1 month. This one is 2 months.",
-        },
-        id="month end, 1 month span from Feb 27 fails",
-    ),
-    pytest.param(
-        [("global", P(back=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T00:00:00",
-        "2025-05-31T14:00:00",
-        {},
-        {"outcome": "pass"},
-        id="zero look-back, start today passes",
-    ),
-    pytest.param(
-        [("global", P(back=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2025-05-30T00:00:00",
-        "2025-05-31T14:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 0, "time_grain": "P1D"},
-            "message": "Start can't be earlier than today.",
-        },
-        id="zero look-back, start yesterday fails",
-    ),
-    pytest.param(
-        [("global", P(forward=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2025-05-30T00:00:00",
-        "2025-06-01T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="zero look-forward, end tomorrow midnight passes",
-    ),
-    pytest.param(
-        [("global", P(forward=(0, "PT1H")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T00:00:00",
-        "2025-05-31T14:30:01",
-        {},
-        {"outcome": "pass"},
-        id="zero look-forward in hours, end one second past now passes",
-    ),
-    pytest.param(
-        [("global", P(forward=(0, "PT1H")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T00:00:00",
-        "2025-05-31T14:30:02",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_FORWARD_EXCEEDED",
-            "rule": "max_look_forward",
-            "source": "global",
-            "limit": {"quantity": 0, "time_grain": "PT1H"},
-            "message": "End can't be later than now.",
-        },
-        id="zero look-forward in hours, end two seconds past now fails",
-    ),
-    pytest.param(
-        [("global", P(span=(6, "PT1H")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T08:30:00",
-        "2025-05-31T14:30:00",
-        {},
-        {"outcome": "pass"},
-        id="sub-day span of exactly 6 hours passes",
-    ),
-    pytest.param(
-        [("global", P(span=(6, "PT1H")))],
-        "2025-05-31T14:30:00",
-        "2025-05-31T08:29:59",
-        "2025-05-31T14:30:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 6, "time_grain": "PT1H"},
-            "message": "Range can't be longer than 6 hours. This one is 7 hours.",
-        },
-        id="sub-day span one second over fails",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "PT1H")))],
-        "2026-06-15T12:00:00",
-        "2026-06-11T12:00:01",
-        "2026-06-11T14:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "PT1H"},
-            "message": "Range can't be longer than 1 hour. This one is 2 hours.",
-        },
-        id="1 hour span, 1 hour 59 minutes 59 seconds reads 2 hours",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1D")))],
-        "2026-06-15T12:00:00",
-        "2026-06-11T00:00:00",
-        "2026-06-12T23:59:59",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1D"},
-            "message": "Range can't be longer than 1 day. This one is 2 days.",
-        },
-        id="1 day span, 1 day 23 hours 59 minutes 59 seconds reads 2 days",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1W")))],
-        "2026-06-15T12:00:00",
-        "2026-06-01T00:00:01",
-        "2026-06-15T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1W"},
-            "message": "Range can't be longer than 1 week. This one is 2 weeks.",
-        },
-        id="1 week span, 13 days 23 hours 59 minutes 59 seconds reads 2 weeks",
-    ),
-    pytest.param(
-        [("global", P(back=(6, "PT1H")))],
-        "2026-03-29T08:00:00",
-        "2026-03-29T02:00:00",
-        "2026-03-29T08:00:00",
-        {},
-        {"outcome": "pass"},
-        id="spring, 6 hours back, start 02:00 passes",
-    ),
-    pytest.param(
-        [("global", P(back=(6, "PT1H")))],
-        "2026-03-29T08:00:00",
-        "2026-03-29T01:59:58",
-        "2026-03-29T08:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 6, "time_grain": "PT1H"},
-            "message": "Start can't be earlier than Mar 29, 2026 02:00 (6 hours ago).",
-        },
-        id="spring, 6 hours back, start 01:59:58 fails",
-    ),
-    pytest.param(
-        [("global", P(back=(6, "PT1H")))],
-        "2026-10-25T05:00:00",
-        "2026-10-24T23:00:00",
-        "2026-10-25T05:00:00",
-        {},
-        {"outcome": "pass"},
-        id="autumn, 6 hours back, start 23:00 the day before passes",
-    ),
-    pytest.param(
-        [("global", P(back=(6, "PT1H")))],
-        "2026-10-25T05:00:00",
-        "2026-10-24T22:59:58",
-        "2026-10-25T05:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 6, "time_grain": "PT1H"},
-            "message": "Start can't be earlier than Oct 24, 2026 23:00 (6 hours ago).",
-        },
-        id="autumn, 6 hours back, start 22:59:58 the day before fails",
-    ),
-    pytest.param(
-        [("global", P(forward=(2, "PT1H")))],
-        "2026-03-29T00:30:00",
-        "2026-03-29T00:00:00",
-        "2026-03-29T02:30:00",
-        {},
-        {"outcome": "pass"},
-        id="spring, 2 hours forward, end 02:30 passes",
-    ),
-    pytest.param(
-        [("global", P(forward=(2, "PT1H")))],
-        "2026-03-29T00:30:00",
-        "2026-03-29T00:00:00",
-        "2026-03-29T02:30:02",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_FORWARD_EXCEEDED",
-            "rule": "max_look_forward",
-            "source": "global",
-            "limit": {"quantity": 2, "time_grain": "PT1H"},
-            "message": "End can't be later than Mar 29, 2026 02:30 (2 hours from now).",
-        },
-        id="spring, 2 hours forward, end 02:30:02 fails",
-    ),
-    pytest.param(
-        [("global", P(back=(1, "P1D")))],
-        "2026-03-29T14:30:00",
-        "2026-03-28T00:00:00",
-        "2026-03-29T14:00:00",
-        {},
-        {"outcome": "pass"},
-        id="spring, 1 day back from 14:30, start Mar 28 passes",
-    ),
-    pytest.param(
-        [("global", P(back=(1, "P1D")))],
-        "2026-03-29T14:30:00",
-        "2026-03-27T23:00:00",
-        "2026-03-29T14:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1D"},
-            "message": "Start can't be earlier than Mar 28, 2026 (1 day ago).",
-        },
-        id="spring, 1 day back from 14:30, start Mar 27 23:00 fails",
-    ),
-    pytest.param(
-        [("global", P(back=(1, "P1D")))],
-        "2026-03-30T10:00:00",
-        "2026-03-29T00:00:00",
-        "2026-03-30T10:00:00",
-        {},
-        {"outcome": "pass"},
-        id="spring, 1 day back from Mar 30, start Mar 29 passes",
-    ),
-    pytest.param(
-        [("global", P(back=(1, "P1D")))],
-        "2026-03-30T10:00:00",
-        "2026-03-28T23:00:00",
-        "2026-03-30T10:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1D"},
-            "message": "Start can't be earlier than Mar 29, 2026 (1 day ago).",
-        },
-        id="spring, 1 day back from Mar 30, start Mar 28 23:00 fails",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1D")))],
-        "2026-03-30T12:00:00",
-        "2026-03-29T00:00:00",
-        "2026-03-30T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="spring, 1 day span over the 23-hour day passes",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1D")))],
-        "2026-03-30T12:00:00",
-        "2026-03-29T00:00:00",
-        "2026-03-30T01:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1D"},
-            "message": "Range can't be longer than 1 day. This one is 2 days.",
-        },
-        id="spring, 1 day span to 01:00 the next day fails",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1D")))],
-        "2026-10-26T12:00:00",
-        "2026-10-25T00:00:00",
-        "2026-10-26T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="autumn, 1 day span over the 25-hour day passes",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1D")))],
-        "2026-10-26T12:00:00",
-        "2026-10-25T00:00:00",
-        "2026-10-26T01:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 1, "time_grain": "P1D"},
-            "message": "Range can't be longer than 1 day. This one is 2 days.",
-        },
-        id="autumn, 1 day span to 01:00 the next day fails",
-    ),
-    pytest.param(
-        [("dataset", P(back=(6, "P1M"))), ("dashboard", P(forward=(0, "P1D")))],
-        "2025-05-31T14:30:00",
-        "2024-01-01T00:00:00",
-        "2025-05-01T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "dataset",
-            "limit": {"quantity": 6, "time_grain": "P1M"},
-            "message": "Start can't be earlier than Nov 30, 2024 (6 months ago).",
-        },
-        id="dataset look-back, dashboard look-forward, start too early",
-    ),
-    pytest.param(
-        [("dataset", P(forward=(0, "P1D"))), ("dashboard", P(back=(6, "P1M")))],
-        "2025-05-31T14:30:00",
-        "2024-01-01T00:00:00",
-        "2025-05-01T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "dashboard",
-            "limit": {"quantity": 6, "time_grain": "P1M"},
-            "message": "Start can't be earlier than Nov 30, 2024 (6 months ago).",
-        },
-        id="dashboard look-back, dataset look-forward, start too early",
-    ),
-    pytest.param(
-        [
-            ("global", None),
-            ("dataset", P(span=(30, "P1D"))),
-            ("dashboard", P(span=(30, "P1D"))),
-        ],
-        "2026-10-30T12:00:00",
-        "2026-09-15T00:00:00",
-        "2026-10-30T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "dataset",
-            "limit": {"quantity": 30, "time_grain": "P1D"},
-            "message": "Range can't be longer than 30 days. This one is 45 days.",
-        },
-        id="span tie dataset=dashboard 30 d",
-    ),
-    pytest.param(
-        [
-            ("global", None),
-            ("dataset", P(back=(30, "P1D"))),
-            ("dashboard", P(back=(30, "P1D"))),
-        ],
-        "2026-10-30T12:00:00",
-        "2026-09-01T00:00:00",
-        "2026-10-30T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "dataset",
-            "limit": {"quantity": 30, "time_grain": "P1D"},
-            "message": "Start can't be earlier than Sep 30, 2026 (30 days ago).",
-        },
-        id="look-back tie 30 d",
-    ),
-    pytest.param(
-        [
-            ("global", None),
-            ("dataset", P(forward=(1, "P1D"))),
-            ("dashboard", P(forward=(1, "P1D"))),
-        ],
-        "2026-10-30T12:00:00",
-        "2026-10-30T00:00:00",
-        "2026-11-05T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_FORWARD_EXCEEDED",
-            "rule": "max_look_forward",
-            "source": "dataset",
-            "limit": {"quantity": 1, "time_grain": "P1D"},
-            "message": "End can't be later than Oct 31, 2026 (1 day from now).",
-        },
-        id="look-forward tie 1 d",
-    ),
-    pytest.param(
-        [
-            ("global", None),
-            ("dataset", P(span=(4, "P1W"))),
-            ("dashboard", P(span=(28, "P1D"))),
-        ],
-        "2026-10-30T12:00:00",
-        "2026-09-15T00:00:00",
-        "2026-10-30T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "dataset",
-            "limit": {"quantity": 4, "time_grain": "P1W"},
-            "message": "Range can't be longer than 4 weeks. This one is 7 weeks.",
-        },
-        id="span tie in other units (4 weeks vs 28 days)",
-    ),
-    pytest.param(
-        [
-            ("global", None),
-            ("dataset", P(span=(30, "P1D"))),
-            ("dashboard", P(span=(20, "P1D"))),
-        ],
-        "2026-10-30T12:00:00",
-        "2026-09-15T00:00:00",
-        "2026-10-30T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "dashboard",
-            "limit": {"quantity": 20, "time_grain": "P1D"},
-            "message": "Range can't be longer than 20 days. This one is 45 days.",
-        },
-        id="control: dashboard stricter (20 d vs 30 d)",
-    ),
-    pytest.param(
-        [
-            ("global", P(span=(30, "P1D"))),
-            ("dataset", P(span=(30, "P1D"))),
-            ("dashboard", P(span=(30, "P1D"))),
-        ],
-        "2026-10-30T12:00:00",
-        "2026-09-15T00:00:00",
-        "2026-10-30T00:00:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_SPAN_EXCEEDED",
-            "rule": "max_span",
-            "source": "global",
-            "limit": {"quantity": 30, "time_grain": "P1D"},
-            "message": "Range can't be longer than 30 days. This one is 45 days.",
-        },
-        id="control: global ties too (global first both orders)",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1M"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2026-03-31T10:00:00",
-        "2026-02-28T00:00:00",
-        "2026-03-31T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="Last month on Mar 31, 1 month span passes",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P3M"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2026-05-31T10:00:00",
-        "2026-02-28T00:00:00",
-        "2026-05-31T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="Last quarter on May 31, 1 quarter span passes",
-    ),
-    pytest.param(
-        [("global", P(span=(1, "P1Y"), back=(13, "P1M"), forward=(0, "P1D")))],
-        "2028-02-29T10:00:00",
-        "2027-02-28T00:00:00",
-        "2028-02-29T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="Last year on Feb 29, 1 year span passes",
-    ),
-    pytest.param(
-        [("global", P(back=(7, "P1D"), forward=(0, "P1D")))],
-        "2026-11-03T14:30:00",
-        "2026-10-27T14:30:00",
-        "2026-11-03T14:30:00",
-        {},
-        {"outcome": "pass"},
-        id="7 days back, start exactly at now minus 7 days passes",
-    ),
-    pytest.param(
-        [("global", P(back=(7, "P1D"), forward=(0, "P1D")))],
-        "2026-11-03T14:30:00",
-        "2026-10-27T14:29:59",
-        "2026-11-03T14:30:00",
-        {},
-        {"outcome": "pass"},
-        id="7 days back, start one second earlier passes",
-    ),
-    pytest.param(
-        [("global", P(back=(7, "P1D"), forward=(0, "P1D")))],
-        "2026-11-03T14:30:00",
-        "2026-10-26T23:59:59",
-        "2026-11-03T14:30:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 7, "time_grain": "P1D"},
-            "message": "Start can't be earlier than Oct 27, 2026 (7 days ago).",
-        },
-        id="7 days back, start one second before midnight 7 days ago fails",
-    ),
-    pytest.param(
-        [("global", P(back=(7, "P1D"), forward=(0, "P1D")))],
-        "2026-11-03T14:30:00",
-        "2026-10-27T00:00:00",
-        "2026-11-03T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="Last 7 days, 7 days back passes",
-    ),
-    pytest.param(
-        [("global", P(back=(7, "P1D"), forward=(0, "P1D")))],
-        "2026-11-03T14:30:00",
-        "2026-11-03T00:00:00",
-        "2026-11-04T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="Today, zero look-forward passes",
-    ),
-    pytest.param(
-        [("global", P(back=(0, "P1D"), forward=(1, "P1D")))],
-        "2026-11-03T14:30:00",
-        "2026-11-03T00:00:00",
-        "2026-11-04T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="Today, zero look-back passes",
-    ),
-    pytest.param(
-        [("global", P(back=(0, "P1D"), forward=(1, "P1D")))],
-        "2026-11-03T14:30:00",
-        "2026-11-03T14:30:00",
-        "2026-11-04T00:00:00",
-        {},
-        {"outcome": "pass"},
-        id="zero look-back, start at now passes",
-    ),
-    pytest.param(
-        [("global", P(back=(0, "P1D"), forward=(1, "P1D")))],
-        "2026-11-03T14:30:00",
-        "2026-11-02T23:59:59",
-        "2026-11-03T14:30:00",
-        {},
-        {
-            "outcome": "failure",
-            "reason_code": "MAX_LOOK_BACK_EXCEEDED",
-            "rule": "max_look_back",
-            "source": "global",
-            "limit": {"quantity": 0, "time_grain": "P1D"},
-            "message": "Start can't be earlier than today.",
-        },
-        id="zero look-back, start one second before midnight today fails",
-    ),
+NOW = "2025-05-31T14:30:00"
+TODAY = "2025-05-31T00:00:00"
+POLICY_A = P(span=(3, "P1M"), back=(13, "P1M"), forward=(0, "P1D"))
+NO_VALID_LEVELS = [
+    ("global", P(back=(0, "PT1H"))),
+    ("dashboard", P(forward=(0, "PT1H"))),
 ]
+
+# A failure kind's reason code and rule.
+FAILURE_KINDS: dict[str, tuple[str, str | None]] = {
+    "span": ("MAX_SPAN_EXCEEDED", "max_span"),
+    "back": ("MAX_LOOK_BACK_EXCEEDED", "max_look_back"),
+    "forward": ("MAX_LOOK_FORWARD_EXCEEDED", "max_look_forward"),
+    "unbounded": ("UNBOUNDED_RANGE", None),
+    "no_valid": ("NO_VALID_RANGE", None),
+}
+
+# The cases of the former browser parity fixture, by the server's now:
+# ``{now: {id: ((levels, since, until), expected[, options])}}``. A bare policy
+# is the global level, otherwise the levels are in level order (global,
+# dataset, dashboard). ``expected`` is an outcome name, or the first failure as
+# ``"<kind> <source>: <message>"`` (``"<kind>: <message>"`` when no level
+# binds), whose limit is the rule of the binding level.
+JUDGE_TABLE: dict[str, dict[str, tuple[Any, ...]]] = {
+    "2026-04-01T12:00": {
+        "whole unit rounding day exactly limit": (
+            (P(span=(90, "P1D")), "2026-01-01", "2026-04-01"),
+            "pass",
+        ),
+        "whole unit rounding day plus one second": (
+            (P(span=(90, "P1D")), "2026-01-01", "2026-04-01T00:00:01"),
+            "span global: Range can't be longer than 90 days. This one is 91 days.",
+        ),
+        "whole unit rounding hour exactly limit": (
+            (P(span=(6, "PT1H")), "2026-01-01", "2026-01-01T06:00"),
+            "pass",
+        ),
+        "whole unit rounding hour plus one second": (
+            (P(span=(6, "PT1H")), "2026-01-01", "2026-01-01T06:00:01"),
+            "span global: Range can't be longer than 6 hours. This one is 7 hours.",
+        ),
+        "whole unit rounding minute exactly limit": (
+            (P(span=(15, "PT1M")), "2026-01-01", "2026-01-01T00:15"),
+            "pass",
+        ),
+        "whole unit rounding minute plus one second": (
+            (P(span=(15, "PT1M")), "2026-01-01", "2026-01-01T00:15:01"),
+            (
+                "span global: Range can't be longer than 15 minutes. This one is 16 "
+                "minutes."
+            ),
+        ),
+        "whole unit rounding month end exactly limit": (
+            (P(span=(1, "P1M")), "2026-02-28", "2026-03-31"),
+            "pass",
+        ),
+        "whole unit rounding month end plus one second": (
+            (P(span=(1, "P1M")), "2026-02-28", "2026-03-31T00:00:01"),
+            "span global: Range can't be longer than 1 month. This one is 2 months.",
+        ),
+        "whole unit rounding leap year exactly limit": (
+            (P(span=(1, "P1Y")), "2024-02-28", "2025-02-28"),
+            "pass",
+        ),
+        "whole unit rounding leap year plus one second": (
+            (P(span=(1, "P1Y")), "2024-02-28", "2025-02-28T00:00:01"),
+            "span global: Range can't be longer than 1 year. This one is 2 years.",
+        ),
+        "whole unit rounding DST day wall clock exactly limit": (
+            (P(span=(1, "P1D")), "2026-03-29", "2026-03-30"),
+            "pass",
+        ),
+        "whole unit rounding DST day wall clock plus one second": (
+            (P(span=(1, "P1D")), "2026-03-29", "2026-03-30T00:00:01"),
+            "span global: Range can't be longer than 1 day. This one is 2 days.",
+        ),
+    },
+    NOW: {
+        "Last 3 months": ((POLICY_A, "2025-02-28", "2025-05-31"), "pass"),
+        "Last 3 months, 1 year ago": (
+            (POLICY_A, "2024-02-28", "2024-05-31"),
+            (
+                'span global: Time comparison "1 year ago": Range can\'t be longer '
+                "than 3 months. This one is 4 months."
+            ),
+            {"time_offset": "1 year ago"},
+        ),
+        "Current quarter": (
+            (POLICY_A, "2025-04-01", "2025-07-01"),
+            "forward global: End can't be later than today.",
+        ),
+        "previous calendar quarter": ((POLICY_A, "2025-01-01", "2025-04-01"), "pass"),
+        "sub-day 08:30:00": (
+            (P(back=(6, "PT1H")), "2025-05-31T08:30", "2025-05-31T14:30"),
+            "pass",
+        ),
+        "sub-day 08:29:59": (
+            (P(back=(6, "PT1H")), "2025-05-31T08:29:59", "2025-05-31T14:30"),
+            "pass",
+        ),
+        "sub-day 08:29:58": (
+            (P(back=(6, "PT1H")), "2025-05-31T08:29:58", "2025-05-31T14:30"),
+            (
+                "back global: Start can't be earlier than May 31, 2025 08:30 (6 hours"
+                " ago)."
+            ),
+        ),
+        "tie 3 x 13 x P1M": (
+            (
+                [
+                    ("global", P(back=(13, "P1M"))),
+                    ("dataset", P(back=(13, "P1M"))),
+                    ("dashboard", P(back=(13, "P1M"))),
+                ],
+                "2023-01-01",
+                "2025-05-01",
+            ),
+            "back global: Start can't be earlier than Apr 30, 2024 (13 months ago).",
+        ),
+        "12 x P1M vs 1 x P1Y": (
+            (
+                [("global", P(back=(12, "P1M"))), ("dashboard", P(back=(1, "P1Y")))],
+                "2023-01-01",
+                "2025-05-01",
+            ),
+            "back global: Start can't be earlier than May 31, 2024 (12 months ago).",
+        ),
+        "dataset 6 x P1M": (
+            (
+                [
+                    ("global", P(back=(13, "P1M"))),
+                    ("dataset", P(back=(6, "P1M"))),
+                    ("dashboard", P(back=(13, "P1M"))),
+                ],
+                "2023-01-01",
+                "2025-05-01",
+            ),
+            "back dataset: Start can't be earlier than Nov 30, 2024 (6 months ago).",
+        ),
+        "spans 90 x P1D + 3 x P1M": (
+            (
+                [("global", P(span=(90, "P1D"))), ("dashboard", P(span=(3, "P1M")))],
+                "2025-02-28",
+                "2025-05-31",
+            ),
+            "span global: Range can't be longer than 90 days. This one is 92 days.",
+        ),
+        "3 months back, May 31": (
+            (P(back=(3, "P1M")), "2025-02-27", "2025-03-01"),
+            "back global: Start can't be earlier than Feb 28, 2025 (3 months ago).",
+        ),
+        "open end": (
+            (POLICY_A, "2025-05-01", None),
+            "unbounded: An end date is required.",
+        ),
+        "open end + dashboard": (
+            (POLICY_A, "2025-05-01", None),
+            (
+                "unbounded: This chart requires a bounded time range. Ask a dashboard"
+                " editor to add or scope a time range filter."
+            ),
+            {"dashboard_id": 7},
+        ),
+        "No filter": (
+            (POLICY_A, None, None),
+            "unbounded: Choose a start and an end date. Time range limits are on.",
+        ),
+        "NO_VALID closed": (
+            (NO_VALID_LEVELS, "2025-05-31T10:00", "2025-05-31T12:00"),
+            (
+                "no_valid: No time range fits the limits: the earliest start (now) is"
+                " not before the latest end (now). Ask an editor or admin to fix the "
+                "limits."
+            ),
+        ),
+        "NO_VALID open end": (
+            (NO_VALID_LEVELS, "2025-05-31T10:00", None),
+            (
+                "no_valid: No time range fits the limits: the earliest start (now) is"
+                " not before the latest end (now). Ask an editor or admin to fix the "
+                "limits."
+            ),
+        ),
+        "NO_VALID No filter": (
+            (NO_VALID_LEVELS, None, None),
+            (
+                "no_valid: No time range fits the limits: the earliest start (now) is"
+                " not before the latest end (now). Ask an editor or admin to fix the "
+                "limits."
+            ),
+        ),
+        "start after end (resolved dates swapped)": (
+            (POLICY_A, "2025-05-02", "2025-05-01"),
+            "since_after_until",
+        ),
+        "no limits, No filter": (
+            ([("global", P()), ("dataset", P()), ("dashboard", P())], None, None),
+            "no_limits",
+        ),
+        "PT0.5H look-back": (
+            (P(back=(1, "PT0.5H")), "2025-05-31T13:00", "2025-05-31T14:30"),
+            (
+                "back global: Start can't be earlier than May 31, 2025 14:00 (30 "
+                "minutes ago)."
+            ),
+        ),
+        "P0.25Y span, 1 year ago": (
+            (P(span=(1, "P0.25Y")), "2024-02-28", "2024-05-31"),
+            (
+                'span global: Time comparison "1 year ago": Range can\'t be longer '
+                "than 1 quarter. This one is 2 quarters."
+            ),
+            {"time_offset": "1 year ago"},
+        ),
+        "P3M span": (
+            (P(span=(1, "P3M")), "2025-01-01", "2025-05-31"),
+            (
+                "span global: Range can't be longer than 1 quarter. This one is 2 "
+                "quarters."
+            ),
+        ),
+        "P3M look-back x 2": (
+            (P(back=(2, "P3M")), "2024-11-01", "2025-05-31"),
+            "back global: Start can't be earlier than Nov 30, 2024 (2 quarters ago).",
+        ),
+        "unknown grain P1Q": (
+            (P(span=(1, "P1Q")), "2025-02-28", "2025-05-31"),
+            "invalid_policy",
+        ),
+        "month end, 3 months back passes at the clamped bound": (
+            (P(back=(3, "P1M")), "2025-02-28", "2025-05-31"),
+            "pass",
+        ),
+        "month end, 1 month span from Mar 31": (
+            (P(span=(1, "P1M")), "2025-02-28", "2025-03-31"),
+            "pass",
+        ),
+        "month end, 1 month span from Feb 27 fails": (
+            (P(span=(1, "P1M")), "2025-02-27", "2025-03-31"),
+            "span global: Range can't be longer than 1 month. This one is 2 months.",
+        ),
+        "zero look-back, start today passes": (
+            (P(back=(0, "P1D")), "2025-05-31", "2025-05-31T14:00"),
+            "pass",
+        ),
+        "zero look-back, start yesterday fails": (
+            (P(back=(0, "P1D")), "2025-05-30", "2025-05-31T14:00"),
+            "back global: Start can't be earlier than today.",
+        ),
+        "zero look-forward, end tomorrow midnight passes": (
+            (P(forward=(0, "P1D")), "2025-05-30", "2025-06-01"),
+            "pass",
+        ),
+        "zero look-forward in hours, end one second past now passes": (
+            (P(forward=(0, "PT1H")), "2025-05-31", "2025-05-31T14:30:01"),
+            "pass",
+        ),
+        "zero look-forward in hours, end two seconds past now fails": (
+            (P(forward=(0, "PT1H")), "2025-05-31", "2025-05-31T14:30:02"),
+            "forward global: End can't be later than now.",
+        ),
+        "sub-day span of exactly 6 hours passes": (
+            (P(span=(6, "PT1H")), "2025-05-31T08:30", "2025-05-31T14:30"),
+            "pass",
+        ),
+        "sub-day span one second over fails": (
+            (P(span=(6, "PT1H")), "2025-05-31T08:29:59", "2025-05-31T14:30"),
+            "span global: Range can't be longer than 6 hours. This one is 7 hours.",
+        ),
+        "dataset look-back, dashboard look-forward, start too early": (
+            (
+                [("dataset", P(back=(6, "P1M"))), ("dashboard", P(forward=(0, "P1D")))],
+                "2024-01-01",
+                "2025-05-01",
+            ),
+            "back dataset: Start can't be earlier than Nov 30, 2024 (6 months ago).",
+        ),
+        "dashboard look-back, dataset look-forward, start too early": (
+            (
+                [("dataset", P(forward=(0, "P1D"))), ("dashboard", P(back=(6, "P1M")))],
+                "2024-01-01",
+                "2025-05-01",
+            ),
+            "back dashboard: Start can't be earlier than Nov 30, 2024 (6 months ago).",
+        ),
+    },
+    "2024-02-29T10:00": {
+        "1 year back, Feb 29": (
+            (P(back=(1, "P1Y")), "2023-02-27", "2023-03-01"),
+            "back global: Start can't be earlier than Feb 28, 2023 (1 year ago).",
+        ),
+        "leap day, 1 year back passes at the clamped bound": (
+            (P(back=(1, "P1Y")), "2023-02-28", "2024-02-29"),
+            "pass",
+        ),
+    },
+    "2026-06-15T12:00": {
+        "1 hour span, 1 hour 59 minutes 59 seconds reads 2 hours": (
+            (P(span=(1, "PT1H")), "2026-06-11T12:00:01", "2026-06-11T14:00"),
+            "span global: Range can't be longer than 1 hour. This one is 2 hours.",
+        ),
+        "1 day span, 1 day 23 hours 59 minutes 59 seconds reads 2 days": (
+            (P(span=(1, "P1D")), "2026-06-11", "2026-06-12T23:59:59"),
+            "span global: Range can't be longer than 1 day. This one is 2 days.",
+        ),
+        "1 week span, 13 days 23 hours 59 minutes 59 seconds reads 2 weeks": (
+            (P(span=(1, "P1W")), "2026-06-01T00:00:01", "2026-06-15"),
+            "span global: Range can't be longer than 1 week. This one is 2 weeks.",
+        ),
+    },
+    "2026-03-29T08:00": {
+        "spring, 6 hours back, start 02:00 passes": (
+            (P(back=(6, "PT1H")), "2026-03-29T02:00", "2026-03-29T08:00"),
+            "pass",
+        ),
+        "spring, 6 hours back, start 01:59:58 fails": (
+            (P(back=(6, "PT1H")), "2026-03-29T01:59:58", "2026-03-29T08:00"),
+            (
+                "back global: Start can't be earlier than Mar 29, 2026 02:00 (6 hours"
+                " ago)."
+            ),
+        ),
+    },
+    "2026-10-25T05:00": {
+        "autumn, 6 hours back, start 23:00 the day before passes": (
+            (P(back=(6, "PT1H")), "2026-10-24T23:00", "2026-10-25T05:00"),
+            "pass",
+        ),
+        "autumn, 6 hours back, start 22:59:58 the day before fails": (
+            (P(back=(6, "PT1H")), "2026-10-24T22:59:58", "2026-10-25T05:00"),
+            (
+                "back global: Start can't be earlier than Oct 24, 2026 23:00 (6 hours"
+                " ago)."
+            ),
+        ),
+    },
+    "2026-03-29T00:30": {
+        "spring, 2 hours forward, end 02:30 passes": (
+            (P(forward=(2, "PT1H")), "2026-03-29", "2026-03-29T02:30"),
+            "pass",
+        ),
+        "spring, 2 hours forward, end 02:30:02 fails": (
+            (P(forward=(2, "PT1H")), "2026-03-29", "2026-03-29T02:30:02"),
+            (
+                "forward global: End can't be later than Mar 29, 2026 02:30 (2 hours "
+                "from now)."
+            ),
+        ),
+    },
+    "2026-03-29T14:30": {
+        "spring, 1 day back from 14:30, start Mar 28 passes": (
+            (P(back=(1, "P1D")), "2026-03-28", "2026-03-29T14:00"),
+            "pass",
+        ),
+        "spring, 1 day back from 14:30, start Mar 27 23:00 fails": (
+            (P(back=(1, "P1D")), "2026-03-27T23:00", "2026-03-29T14:00"),
+            "back global: Start can't be earlier than Mar 28, 2026 (1 day ago).",
+        ),
+    },
+    "2026-03-30T10:00": {
+        "spring, 1 day back from Mar 30, start Mar 29 passes": (
+            (P(back=(1, "P1D")), "2026-03-29", "2026-03-30T10:00"),
+            "pass",
+        ),
+        "spring, 1 day back from Mar 30, start Mar 28 23:00 fails": (
+            (P(back=(1, "P1D")), "2026-03-28T23:00", "2026-03-30T10:00"),
+            "back global: Start can't be earlier than Mar 29, 2026 (1 day ago).",
+        ),
+    },
+    "2026-03-30T12:00": {
+        "spring, 1 day span over the 23-hour day passes": (
+            (P(span=(1, "P1D")), "2026-03-29", "2026-03-30"),
+            "pass",
+        ),
+        "spring, 1 day span to 01:00 the next day fails": (
+            (P(span=(1, "P1D")), "2026-03-29", "2026-03-30T01:00"),
+            "span global: Range can't be longer than 1 day. This one is 2 days.",
+        ),
+    },
+    "2026-10-26T12:00": {
+        "autumn, 1 day span over the 25-hour day passes": (
+            (P(span=(1, "P1D")), "2026-10-25", "2026-10-26"),
+            "pass",
+        ),
+        "autumn, 1 day span to 01:00 the next day fails": (
+            (P(span=(1, "P1D")), "2026-10-25", "2026-10-26T01:00"),
+            "span global: Range can't be longer than 1 day. This one is 2 days.",
+        ),
+    },
+    "2026-10-30T12:00": {
+        "span tie dataset=dashboard 30 d": (
+            (
+                [
+                    ("global", None),
+                    ("dataset", P(span=(30, "P1D"))),
+                    ("dashboard", P(span=(30, "P1D"))),
+                ],
+                "2026-09-15",
+                "2026-10-30",
+            ),
+            "span dataset: Range can't be longer than 30 days. This one is 45 days.",
+        ),
+        "look-back tie 30 d": (
+            (
+                [
+                    ("global", None),
+                    ("dataset", P(back=(30, "P1D"))),
+                    ("dashboard", P(back=(30, "P1D"))),
+                ],
+                "2026-09-01",
+                "2026-10-30",
+            ),
+            "back dataset: Start can't be earlier than Sep 30, 2026 (30 days ago).",
+        ),
+        "look-forward tie 1 d": (
+            (
+                [
+                    ("global", None),
+                    ("dataset", P(forward=(1, "P1D"))),
+                    ("dashboard", P(forward=(1, "P1D"))),
+                ],
+                "2026-10-30",
+                "2026-11-05",
+            ),
+            "forward dataset: End can't be later than Oct 31, 2026 (1 day from now).",
+        ),
+        "span tie in other units (4 weeks vs 28 days)": (
+            (
+                [
+                    ("global", None),
+                    ("dataset", P(span=(4, "P1W"))),
+                    ("dashboard", P(span=(28, "P1D"))),
+                ],
+                "2026-09-15",
+                "2026-10-30",
+            ),
+            "span dataset: Range can't be longer than 4 weeks. This one is 7 weeks.",
+        ),
+        "control: dashboard stricter (20 d vs 30 d)": (
+            (
+                [
+                    ("global", None),
+                    ("dataset", P(span=(30, "P1D"))),
+                    ("dashboard", P(span=(20, "P1D"))),
+                ],
+                "2026-09-15",
+                "2026-10-30",
+            ),
+            "span dashboard: Range can't be longer than 20 days. This one is 45 days.",
+        ),
+        "control: global ties too (global first both orders)": (
+            (
+                [
+                    ("global", P(span=(30, "P1D"))),
+                    ("dataset", P(span=(30, "P1D"))),
+                    ("dashboard", P(span=(30, "P1D"))),
+                ],
+                "2026-09-15",
+                "2026-10-30",
+            ),
+            "span global: Range can't be longer than 30 days. This one is 45 days.",
+        ),
+    },
+    "2026-03-31T10:00": {
+        "Last month on Mar 31, 1 month span passes": (
+            (
+                P(span=(1, "P1M"), back=(13, "P1M"), forward=(0, "P1D")),
+                "2026-02-28",
+                "2026-03-31",
+            ),
+            "pass",
+        ),
+    },
+    "2026-05-31T10:00": {
+        "Last quarter on May 31, 1 quarter span passes": (
+            (
+                P(span=(1, "P3M"), back=(13, "P1M"), forward=(0, "P1D")),
+                "2026-02-28",
+                "2026-05-31",
+            ),
+            "pass",
+        ),
+    },
+    "2028-02-29T10:00": {
+        "Last year on Feb 29, 1 year span passes": (
+            (
+                P(span=(1, "P1Y"), back=(13, "P1M"), forward=(0, "P1D")),
+                "2027-02-28",
+                "2028-02-29",
+            ),
+            "pass",
+        ),
+    },
+    "2026-11-03T14:30": {
+        "7 days back, start exactly at now minus 7 days passes": (
+            (
+                P(back=(7, "P1D"), forward=(0, "P1D")),
+                "2026-10-27T14:30",
+                "2026-11-03T14:30",
+            ),
+            "pass",
+        ),
+        "7 days back, start one second earlier passes": (
+            (
+                P(back=(7, "P1D"), forward=(0, "P1D")),
+                "2026-10-27T14:29:59",
+                "2026-11-03T14:30",
+            ),
+            "pass",
+        ),
+        "7 days back, start one second before midnight 7 days ago fails": (
+            (
+                P(back=(7, "P1D"), forward=(0, "P1D")),
+                "2026-10-26T23:59:59",
+                "2026-11-03T14:30",
+            ),
+            "back global: Start can't be earlier than Oct 27, 2026 (7 days ago).",
+        ),
+        "Last 7 days, 7 days back passes": (
+            (P(back=(7, "P1D"), forward=(0, "P1D")), "2026-10-27", "2026-11-03"),
+            "pass",
+        ),
+        "Today, zero look-forward passes": (
+            (P(back=(7, "P1D"), forward=(0, "P1D")), "2026-11-03", "2026-11-04"),
+            "pass",
+        ),
+        "Today, zero look-back passes": (
+            (P(back=(0, "P1D"), forward=(1, "P1D")), "2026-11-03", "2026-11-04"),
+            "pass",
+        ),
+        "zero look-back, start at now passes": (
+            (P(back=(0, "P1D"), forward=(1, "P1D")), "2026-11-03T14:30", "2026-11-04"),
+            "pass",
+        ),
+        "zero look-back, start one second before midnight today fails": (
+            (
+                P(back=(0, "P1D"), forward=(1, "P1D")),
+                "2026-11-02T23:59:59",
+                "2026-11-03T14:30",
+            ),
+            "back global: Start can't be earlier than today.",
+        ),
+    },
+}
+
+
+def _expected_outcome(levels: list[tuple[str, Any]], expected: str) -> dict[str, Any]:
+    head, sep, message = expected.partition(": ")
+    if not sep:
+        return {"outcome": expected}
+    kind, _, source = head.partition(" ")
+    reason_code, rule = FAILURE_KINDS[kind]
+    return {
+        "outcome": "failure",
+        "reason_code": reason_code,
+        "rule": rule,
+        "source": source or None,
+        "limit": dict(levels)[source][rule] if source and rule else None,
+        "message": message,
+    }
+
+
+def _judge_cases() -> list[Any]:
+    params = []
+    for now, rows in JUDGE_TABLE.items():
+        for id_, ((levels, since, until), expected, *options) in rows.items():
+            if isinstance(levels, dict):
+                levels = [("global", levels)]
+            outcome = _expected_outcome(levels, expected)
+            kwargs = options[0] if options else {}
+            params.append(
+                pytest.param(levels, now, since, until, kwargs, outcome, id=id_)
+            )
+    return params
+
+
+JUDGE_CASES = _judge_cases()
 
 
 def _outcome(
@@ -1299,11 +709,6 @@ def test_judge_case(
 ) -> None:
     mocker.patch.dict(current_app.config, ALIAS_ADDONS)
     assert _outcome(levels, now, since, until, options) == expected
-
-
-NOW = "2025-05-31T14:30:00"
-TODAY = "2025-05-31T00:00:00"
-POLICY_A = P(span=(3, "P1M"), back=(13, "P1M"), forward=(0, "P1D"))
 
 
 def _failures(

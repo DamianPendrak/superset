@@ -20,6 +20,15 @@ import fetchMock from 'fetch-mock';
 import { DatasourceType, SupersetClient } from '@superset-ui/core';
 import { extendedDayjs } from '@superset-ui/core/utils/dates';
 import {
+  lookBackFailure,
+  mockTimeRangeCheck,
+  serverBound,
+  serverLimit,
+  serverLimits,
+  spanFailure,
+  unboundedFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
+import {
   allowedUnits,
   CHART_RANGES_MAX_CHARTS,
   ChartRangesEntry,
@@ -41,12 +50,7 @@ import {
   NO_LIMITS,
   Policy,
   ruleShapeErrors,
-  ServerBound,
-  ServerFailure,
-  ServerLimit,
-  ServerLimits,
   tableDatasetId,
-  TimeRangeCheckResult,
   toFailure,
   toLimits,
 } from '.';
@@ -57,67 +61,32 @@ import {
 const TODAY = '2025-05-31T00:00:00';
 const NOW = '2025-05-31T14:30:00';
 
-const limit = (overrides: Partial<ServerLimit> = {}): ServerLimit => ({
-  source: 'global',
-  quantity: 13,
-  time_grain: 'P1M',
-  count: 1,
-  unit: 'month',
-  sub_day: false,
-  label: '13 months',
-  ...overrides,
-});
-
-const LOOK_BACK: ServerBound = {
-  value: '2024-04-30T00:00:00',
-  limit: limit(),
-  day_reason: 'Before the earliest start allowed (Apr 30, 2024)',
-};
-
-const NO_FUTURE: ServerBound = {
-  value: '2025-06-01T00:00:00',
-  limit: limit({
-    quantity: 0,
-    time_grain: 'P1D',
-    unit: 'day',
-    label: '0 days',
-  }),
-  day_reason: 'After today',
-};
-
-const SPAN = limit({ quantity: 3, label: '3 months' });
-
-const LIMITS: ServerLimits = {
-  max_span: [SPAN],
-  earliest_start: LOOK_BACK,
-  latest_end: NO_FUTURE,
+const LOOK_BACK = serverBound(
+  '2024-04-30T00:00:00',
+  serverLimit(13, 'P1M', '13 months'),
+  'Before the earliest start allowed (Apr 30, 2024)',
+);
+const NO_FUTURE = serverBound(
+  '2025-06-01T00:00:00',
+  serverLimit(0, 'P1D', '0 days'),
+  'After today',
+);
+const SPAN = serverLimit(3, 'P1M', '3 months');
+const LIMITS = serverLimits({
+  maxSpan: [SPAN],
+  earliestStart: LOOK_BACK,
+  latestEnd: NO_FUTURE,
   span: { limit: SPAN, start: '2025-02-28T00:00:00' },
   parts: 'up to 3 months, within the last 13 months, no future dates',
   line: 'Admin limit: up to 3 months, within the last 13 months, no future dates.',
-  dashboard_line:
+  dashboardLine:
     'Limit on this dashboard: up to 3 months, within the last 13 months, no future dates',
-};
-
-const spanFailure = (
-  overrides: Partial<ServerFailure> = {},
-): ServerFailure => ({
-  reason: 'MAX_SPAN_EXCEEDED',
-  rule: 'max_span',
-  field: 'range',
-  source: 'dashboard',
-  limit: limit({
-    source: 'dashboard',
-    quantity: 90,
-    time_grain: 'P1D',
-    unit: 'day',
-    label: '90 days',
-  }),
-  bound: '2024-10-03T00:00:00',
-  message: "Range can't be longer than 90 days. This one is 366 days.",
-  plain_message: "Range can't be longer than 90 days. This one is 366 days.",
-  length: '366 days',
-  ...overrides,
 });
+const SPAN_FAILURE = spanFailure(
+  serverLimit(90, 'P1D', '90 days', 'dashboard'),
+  '366 days',
+  { bound: '2024-10-03T00:00:00' },
+);
 
 const policy = (rules: Partial<Policy> = {}): Policy => ({
   max_span: null,
@@ -126,16 +95,20 @@ const policy = (rules: Partial<Policy> = {}): Policy => ({
   ...rules,
 });
 
-test('tableDatasetId reads only a table datasource key', () => {
-  expect(tableDatasetId('5__table')).toBe(5);
-  expect(tableDatasetId('5__query')).toBeNull();
-  expect(tableDatasetId('5__semantic_view')).toBeNull();
-  expect(tableDatasetId('')).toBeNull();
-  expect(tableDatasetId(undefined)).toBeNull();
-  expect(tableDatasetId('x__table')).toBeNull();
+test.each([
+  ['5__table', 5],
+  ['5__query', null],
+  ['5__semantic_view', null],
+  ['', null],
+  [undefined, null],
+  ['x__table', null],
+])('tableDatasetId(%p) is %p', (key, id) => {
+  expect(tableDatasetId(key)).toBe(id);
 });
 
 test('hasLimits is false without a level that sets a rule', () => {
+  const nine = policy({ max_span: { quantity: 9, time_grain: 'P1W' } });
+
   expect(hasLimits([])).toBe(false);
   expect(
     hasLimits([
@@ -146,10 +119,7 @@ test('hasLimits is false without a level that sets a rule', () => {
   expect(
     hasLimits([
       { source: 'global', policy: null },
-      {
-        source: 'dataset',
-        policy: policy({ max_span: { quantity: 9, time_grain: 'P1W' } }),
-      },
+      { source: 'dataset', policy: nine },
     ]),
   ).toBe(true);
 });
@@ -191,7 +161,7 @@ test('toLimits reads the server limits as dates and camel case', () => {
 });
 
 test('toFailure keeps the server message, length and bound', () => {
-  const failure = toFailure(spanFailure());
+  const failure = toFailure(SPAN_FAILURE);
 
   expect(failure).toMatchObject({
     reason: 'MAX_SPAN_EXCEEDED',
@@ -200,18 +170,12 @@ test('toFailure keeps the server message, length and bound', () => {
     length: '366 days',
   });
   expect(failure.bound?.format('YYYY-MM-DD')).toBe('2024-10-03');
-  expect(toFailure(spanFailure({ bound: null })).bound).toBeUndefined();
+  expect(toFailure({ ...SPAN_FAILURE, bound: null }).bound).toBeUndefined();
 });
 
 test('describeFailure says "End is required on this dashboard" for a blank end on a dashboard only', () => {
   const blankEnd = toFailure(
-    spanFailure({
-      reason: 'UNBOUNDED_RANGE',
-      rule: null,
-      field: 'end',
-      limit: null,
-      message: 'An end date is required.',
-    }),
+    unboundedFailure('An end date is required.', { field: 'end' }),
   );
 
   expect(describeFailure(blankEnd, true)).toBe(
@@ -225,15 +189,8 @@ test('describeFailure says "End is required on this dashboard" for a blank end o
 
 test('describeFirstFailure gives the dashboard span text on a dashboard, with the length when asked', () => {
   const failures = [
-    toFailure(spanFailure()),
-    toFailure(
-      spanFailure({
-        reason: 'MAX_LOOK_BACK_EXCEEDED',
-        field: 'start',
-        message: "Start can't be earlier than Apr 30, 2024 (13 months ago).",
-        length: null,
-      }),
-    ),
+    toFailure(SPAN_FAILURE),
+    toFailure(lookBackFailure(LOOK_BACK.limit, 'Apr 30, 2024 (13 months ago)')),
   ];
 
   expect(describeFirstFailure(failures, true)).toBe(
@@ -270,43 +227,35 @@ test('describeLimits picks the line for the screen, with the time zone sentence'
 
 // Calendar cells are browser-local; the same wall-clock day must give the
 // same answer whatever the time of day of the cell.
-const cells = (day: string) => [
-  extendedDayjs(`${day}T00:00:00`),
-  extendedDayjs(`${day}T23:59:59`),
-];
+test.each([
+  ['2024-04-29', 'start', LOOK_BACK.day_reason],
+  ['2024-04-29', 'end', LOOK_BACK.day_reason],
+  ['2024-04-30', 'start', null],
+  ['2025-05-31', 'start', null],
+  ['2025-06-01', 'start', 'After today'],
+  ['2025-06-01', 'end', null],
+  ['2025-06-02', 'end', 'After today'],
+] as const)(
+  'calendar day %s in the %s calendar is greyed with %p',
+  (day, calendar, reason) => {
+    const limits = toLimits(LIMITS);
+    const results = ['T00:00:00', 'T23:59:59'].map(time =>
+      disabledDayReason(extendedDayjs(`${day}${time}`), limits, calendar),
+    );
 
-const reason = (day: string, calendar: 'start' | 'end') => {
-  const limits = toLimits(LIMITS);
-  const results = cells(day).map(cell =>
-    disabledDayReason(cell, limits, calendar),
-  );
-  expect(new Set(results).size).toBe(1);
-  return results[0];
-};
-
-test('calendar days outside the server bounds are greyed, with its reason', () => {
-  expect(reason('2024-04-29', 'start')).toBe(
-    'Before the earliest start allowed (Apr 30, 2024)',
-  );
-  expect(reason('2024-04-29', 'end')).toBe(
-    'Before the earliest start allowed (Apr 30, 2024)',
-  );
-  expect(reason('2024-04-30', 'start')).toBeNull();
-  expect(reason('2025-05-31', 'start')).toBeNull();
-  expect(reason('2025-06-01', 'start')).toBe('After today');
-  expect(reason('2025-06-01', 'end')).toBeNull();
-  expect(reason('2025-06-02', 'end')).toBe('After today');
-});
+    expect(results).toEqual([reason, reason]);
+  },
+);
 
 test('a partial earliest-start day stays open, and no bound greys nothing', () => {
   const hours = toLimits({
     ...LIMITS,
     latest_end: null,
-    earliest_start: {
-      value: '2025-05-30T02:30:00',
-      limit: limit({ quantity: 36, time_grain: 'PT1H', unit: 'hour' }),
-      day_reason: 'Before the earliest start allowed (May 30, 2025 02:30)',
-    },
+    earliest_start: serverBound(
+      '2025-05-30T02:30:00',
+      serverLimit(36, 'PT1H', '36 hours'),
+      'Before the earliest start allowed (May 30, 2025 02:30)',
+    ),
   });
 
   expect(isStartDayDisabled(extendedDayjs('2025-05-29T12:00:00'), hours)).toBe(
@@ -318,7 +267,6 @@ test('a partial earliest-start day stays open, and no bound greys nothing', () =
   expect(isEndDayDisabled(extendedDayjs('2020-01-01'), NO_LIMITS)).toBe(false);
 });
 
-const CHECK_URL = 'glob:*/api/v1/time_range_limits/check/';
 const CHART_RANGES_URL = 'glob:*/api/v1/time_range_limits/chart_ranges/';
 
 const withClient = async (run: () => Promise<void>) => {
@@ -343,41 +291,21 @@ const LEVELS: Level[] = [
   },
 ];
 
-const checkResult = (
-  overrides: Partial<TimeRangeCheckResult> = {},
-): { result: TimeRangeCheckResult } => ({
-  result: {
-    now: NOW,
-    today: TODAY,
-    timezone: 'UTC',
-    unavailable: false,
-    limits: LIMITS,
-    ranges: [
-      {
-        time_range: 'Last week',
-        status: 'checked',
-        since: '2025-05-24T00:00:00',
-        until: TODAY,
-        failures: [],
-        span: null,
-        parts: '',
-        line: 'Admin limit: up to 60 days.',
-        dashboard_line: 'Limit on this dashboard: up to 60 days',
-      },
-      {
-        time_range: 'nonsense',
-        status: 'error',
-        message: 'Unexpected time range: nonsense',
-      },
-    ],
-    ...overrides,
-  },
-});
-
 test('checkTimeRanges sends the levels and ranges, and reads each answer', async () => {
   await withClient(async () => {
     const post = jest.spyOn(SupersetClient, 'post');
-    fetchMock.post(CHECK_URL, checkResult());
+    mockTimeRangeCheck(
+      timeRange =>
+        timeRange === 'Last week'
+          ? {
+              since: '2025-05-24T00:00:00',
+              until: TODAY,
+              line: 'Admin limit: up to 60 days.',
+              dashboardLine: 'Limit on this dashboard: up to 60 days',
+            }
+          : { error: `Unexpected time range: ${timeRange}` },
+      { limits: LIMITS },
+    );
 
     const [lastWeek, nonsense] = await checkTimeRanges(
       ['Last week', 'nonsense'],
@@ -411,10 +339,9 @@ test('checkTimeRanges sends the levels and ranges, and reads each answer', async
 
 test('checkTimeRange: a rule with no known length is an unavailable check', async () => {
   await withClient(async () => {
-    fetchMock.post(
-      CHECK_URL,
-      checkResult({ unavailable: true, limits: null, ranges: [] }),
-    );
+    mockTimeRangeCheck(() => ({ since: null, until: null }), {
+      unavailable: true,
+    });
 
     expect(await checkTimeRange('Last week', LEVELS)).toEqual({
       timeRange: 'Last week',
@@ -518,6 +445,8 @@ test("judgeChartRanges reads each chart's server judgement", () => {
     time_offset: null,
     source: [{ kind: 'time_range' as const, query_index: 0, index: null }],
   };
+  const chart = { status: 'ok' as const, ranges: [], dataset_id: 7 };
+  const forbidden = { status: 403, body: { message: 'Forbidden' } };
   const calls = [
     {
       keys: ['open', 'bad', 'flat', 'gone', 'none'],
@@ -527,44 +456,20 @@ test("judgeChartRanges reads each chart's server judgement", () => {
         timezone: 'UTC',
         charts: [
           {
+            ...chart,
             key: 'open',
-            status: 'ok' as const,
-            ranges: [],
-            dataset_id: 7,
             dashboard_id: 1,
             judgement: {
               status: 'unbounded' as const,
-              failures: [
-                {
-                  ...spanFailure({
-                    reason: 'UNBOUNDED_RANGE',
-                    rule: null,
-                    limit: null,
-                  }),
-                  range,
-                },
-              ],
+              failures: [{ ...unboundedFailure(), range }],
               earliest_start: LOOK_BACK,
             },
           },
+          { key: 'bad', status: 'error' as const, error: forbidden },
+          { ...chart, key: 'flat', dashboard_id: null, non_temporal: true },
           {
-            key: 'bad',
-            status: 'error' as const,
-            error: { status: 403, body: { message: 'Forbidden' } },
-          },
-          {
-            key: 'flat',
-            status: 'ok' as const,
-            ranges: [],
-            dataset_id: 7,
-            dashboard_id: null,
-            non_temporal: true,
-          },
-          {
+            ...chart,
             key: 'gone',
-            status: 'ok' as const,
-            ranges: [],
-            dataset_id: 7,
             dashboard_id: null,
             judgement: {
               status: 'unavailable' as const,
@@ -583,10 +488,7 @@ test("judgeChartRanges reads each chart's server judgement", () => {
     status: 'unbounded',
     failures: [{ reason: 'UNBOUNDED_RANGE', range }],
   });
-  expect(judgements.bad).toEqual({
-    status: 'error',
-    error: { status: 403, body: { message: 'Forbidden' } },
-  });
+  expect(judgements.bad).toEqual({ status: 'error', error: forbidden });
   expect(judgements.flat).toEqual({ status: 'valid', nonTemporal: true });
   expect(judgements.gone).toEqual({ status: 'unavailable' });
   expect(judgements.none).toEqual({ status: 'unavailable' });
@@ -624,22 +526,29 @@ test('allowedUnits keeps sub-day units under a sub-day global rule', () => {
   ]);
 });
 
-test('completeRule and ruleShapeErrors check a draft the form can judge alone', () => {
+test('completeRule keeps only a rule with a quantity and a unit', () => {
   expect(completeRule({ quantity: 0, time_grain: 'P1D' })).toEqual({
     quantity: 0,
     time_grain: 'P1D',
   });
   expect(completeRule({ quantity: 3, time_grain: null })).toBeNull();
-  expect(
-    ruleShapeErrors('max_span', { quantity: 3, time_grain: null }),
-  ).toEqual({ time_grain: 'Select a unit.' });
-  expect(
-    ruleShapeErrors('max_span', { quantity: 0, time_grain: 'P1D' }),
-  ).toEqual({ quantity: 'Enter a whole number from 1 to 9999.' });
-  expect(
-    ruleShapeErrors('max_look_back', { quantity: 1.5, time_grain: 'P1D' }),
-  ).toEqual({ quantity: 'Enter a whole number from 0 to 9999.' });
-  expect(
-    ruleShapeErrors('max_look_back', { quantity: null, time_grain: 'P1D' }),
-  ).toEqual({});
 });
+
+test.each([
+  ['max_span', 3, null, { time_grain: 'Select a unit.' }],
+  ['max_span', 0, 'P1D', { quantity: 'Enter a whole number from 1 to 9999.' }],
+  [
+    'max_look_back',
+    1.5,
+    'P1D',
+    { quantity: 'Enter a whole number from 0 to 9999.' },
+  ],
+  ['max_look_back', null, 'P1D', {}],
+] as const)(
+  'ruleShapeErrors(%s, %p %s) is %j',
+  (rule, quantity, timeGrain, errors) => {
+    expect(ruleShapeErrors(rule, { quantity, time_grain: timeGrain })).toEqual(
+      errors,
+    );
+  },
+);
