@@ -28,13 +28,15 @@ import {
   DraftPolicy,
   Policy,
   Rule,
+  RuleLabels,
+  RuleName,
   SaveCheckChart,
   SaveCheckResult,
 } from 'src/utils/timeRangeLimits';
 import TimeRangeLimitsSection, {
   TimeRangeLimitsSectionProps,
 } from './TimeRangeLimitsSection';
-import { toDraft, validateTimeRangeLimits } from './policyDraft';
+import { draftToPolicy, toDraft, validateTimeRangeLimits } from './policyDraft';
 import { SaveCheck } from './useSaveCheck';
 
 jest.setTimeout(60000);
@@ -59,24 +61,62 @@ const GRAINS = [
   { value: 'P1Y', label: 'Year' },
 ];
 
+/** Each global rule in the editor's words, as the limits GET words them. */
+const globalLabels = (
+  labels: Partial<Record<RuleName, string>> = {},
+): Record<RuleName, string | null> => ({
+  max_span: null,
+  max_look_back: null,
+  max_look_forward: null,
+  ...labels,
+});
+
+/** What both levels enforce per rule, as the server words it. */
+const effectiveLabels = (labels: Partial<RuleLabels> = {}): RuleLabels => ({
+  max_span: 'No limit',
+  max_look_back: 'No limit',
+  max_look_forward: 'No limit',
+  ...labels,
+});
+
+const NINETY_DAYS = policy({ max_span: rule(90, 'P1D') });
+
+const checked = (
+  result: Partial<SaveCheckResult>,
+  checkedPolicy: Policy | null = NINETY_DAYS,
+  state: SaveCheck['state'] = 'done',
+): SaveCheck => ({
+  state,
+  result: { charts: [], filters: [], unlimited: [], unchecked: [], ...result },
+  checkedPolicy,
+});
+
+/** The save check's answer for the edited policy, standing in for the server. */
+type SaveCheckServer = (edited: Policy) => Partial<SaveCheckResult>;
+
 type HarnessProps = Partial<TimeRangeLimitsSectionProps> & {
   initial?: DraftPolicy;
+  server?: SaveCheckServer;
 };
 
-function Harness({ initial, ...props }: HarnessProps) {
+/**
+ * Holds the edited value as `useTimeRangeLimits` does: shape errors from the
+ * form, and, while there are none, the save check's answer for the edited
+ * policy (its `field_errors`, labels and dataset rules) from `server`.
+ */
+function Harness({ initial, server, ...props }: HarnessProps) {
   const stored = props.stored ?? policy();
   const global = props.global ?? null;
   const [value, setValue] = useState(initial ?? toDraft(stored));
   const state = props.state ?? 'ready';
-  const errors =
-    props.errors ??
-    (state === 'ready'
-      ? validateTimeRangeLimits({
-          global,
-          value,
-          stored,
-        })
-      : {});
+  const shapeErrors =
+    state === 'ready' ? validateTimeRangeLimits({ value, stored }) : {};
+  const edited = draftToPolicy(value);
+  const answer =
+    server && state === 'ready' && !Object.keys(shapeErrors).length
+      ? server(edited)
+      : undefined;
+  const errors = props.errors ?? { ...answer?.field_errors, ...shapeErrors };
   return (
     <TimeRangeLimitsSection
       level="dashboard"
@@ -87,6 +127,7 @@ function Harness({ initial, ...props }: HarnessProps) {
       showApplyNote={false}
       onRetry={jest.fn()}
       onRetrySave={jest.fn()}
+      saveCheck={answer ? checked(answer, edited) : undefined}
       {...props}
       global={global}
       stored={stored}
@@ -100,6 +141,13 @@ function Harness({ initial, ...props }: HarnessProps) {
     />
   );
 }
+
+/** The save check's field error for a span longer than the admin's. */
+const longerThanAdmin = (limit: string) => ({
+  field_errors: {
+    'max_span.quantity': `Can't be longer than the admin limit (${limit})`,
+  },
+});
 
 const row = (name: RegExp) => screen.getByRole('row', { name });
 const cells = (name: RegExp) => within(row(name)).getAllByRole('cell');
@@ -138,7 +186,12 @@ async function pickUnit(label: string, option: string) {
 }
 
 test('renders the three rules with column headers', () => {
-  render(<Harness global={policy({ max_span: rule(12, 'P1W') })} />);
+  render(
+    <Harness
+      global={policy({ max_span: rule(12, 'P1W') })}
+      globalLabels={globalLabels({ max_span: '12 weeks' })}
+    />,
+  );
 
   const region = screen.getByRole('region', { name: 'Time range limits' });
   expect(
@@ -209,6 +262,18 @@ test('effective column', async () => {
         max_look_back: rule(2, 'P1D'),
       })}
       stored={policy({ max_look_back: rule(49, 'PT1H') })}
+      effectiveLabels={effectiveLabels({
+        max_span: '1 year',
+        max_look_back: '2 days ago and 49 hours ago; both enforced',
+      })}
+      server={edited => ({
+        effective_labels: effectiveLabels({
+          max_span: edited.max_span?.quantity === 90 ? '90 days' : '1 year',
+          max_look_back: edited.max_look_back
+            ? '2 days ago and 49 hours ago; both enforced'
+            : '2 days ago',
+        }),
+      })}
     />,
   );
 
@@ -218,6 +283,7 @@ test('effective column', async () => {
     '2 days ago and 49 hours ago; both enforced',
   );
 
+  // Half filled: no save check, so the stored policy's labels stay.
   await setQuantity('Longest range', '90');
   expect(cells(/Longest range/)[3]).toHaveTextContent('1 year');
   await pickUnit('Longest range', 'Day');
@@ -232,6 +298,9 @@ test('looser than global', async () => {
     <Harness
       global={policy({ max_span: rule(12, 'P1W') })}
       stored={policy({ max_span: rule(12, 'P1W') })}
+      server={edited =>
+        edited.max_span?.quantity === 13 ? longerThanAdmin('12 weeks') : {}
+      }
     />,
   );
 
@@ -246,7 +315,14 @@ test('looser than global', async () => {
   );
   unmount();
 
-  render(<Harness global={policy({ max_span: rule(1, 'P1Y') })} />);
+  render(
+    <Harness
+      global={policy({ max_span: rule(1, 'P1Y') })}
+      server={edited =>
+        edited.max_span?.quantity === 366 ? longerThanAdmin('1 year') : {}
+      }
+    />,
+  );
   await setQuantity('Longest range', '366');
   await pickUnit('Longest range', 'Day');
   expect(
@@ -280,10 +356,31 @@ test.each(['dashboard', 'dataset'] as const)(
           max_look_forward: rule(90, 'P1D'),
         })}
         needsReview={[
-          { rule: 'max_span', reason: 'LOOSER_THAN_GLOBAL' },
-          { rule: 'max_look_back', reason: 'UNIT_MISMATCH' },
-          { rule: 'max_look_forward', reason: 'LOOSER_THAN_GLOBAL' },
+          {
+            rule: 'max_span',
+            reason: 'LOOSER_THAN_GLOBAL',
+            global_applies: true,
+            global_label: '30 days',
+            level_label: '2 months',
+          },
+          {
+            rule: 'max_look_back',
+            reason: 'UNIT_MISMATCH',
+            global_applies: false,
+            global_label: '2 days',
+            level_label: '48 hours',
+          },
+          {
+            rule: 'max_look_forward',
+            reason: 'LOOSER_THAN_GLOBAL',
+            global_applies: false,
+            global_label: '3 months',
+            level_label: '90 days',
+          },
         ]}
+        server={edited =>
+          edited.max_span?.quantity === 20 ? longerThanAdmin('30 days') : {}
+        }
       />,
     );
 
@@ -319,24 +416,36 @@ test('datasets with stricter limits', async () => {
       global={policy({ max_span: rule(3, 'P1M') })}
       stored={policy({ max_span: rule(90, 'P1D') })}
       onChange={onChange}
-      datasets={[
-        { id: 1, name: 'Calls', policy: policy({ max_span: rule(4, 'P1W') }) },
-        { id: 2, name: 'Equal', policy: policy({ max_span: rule(90, 'P1D') }) },
-        {
-          id: 3,
-          name: 'Looser',
-          policy: policy({ max_span: rule(6, 'P1M') }),
-        },
-        {
-          id: 4,
-          name: 'Hours',
-          policy: policy({
-            max_span: rule(48, 'PT1H'),
-            max_look_back: rule(1, 'P1W'),
-          }),
-        },
-        { id: 6, name: 'Unset', policy: policy() },
-      ]}
+      server={edited => ({
+        dataset_rules: [
+          {
+            name: 'Calls',
+            rules: [{ rule: 'max_span', label: '4 weeks', both_apply: false }],
+          },
+          // Under the global 3 months alone, 90 days applies alongside it.
+          ...(edited.max_span
+            ? []
+            : [
+                {
+                  name: 'Equal',
+                  rules: [
+                    {
+                      rule: 'max_span' as const,
+                      label: '90 days',
+                      both_apply: true,
+                    },
+                  ],
+                },
+              ]),
+          {
+            name: 'Hours',
+            rules: [
+              { rule: 'max_span', label: '48 hours', both_apply: false },
+              { rule: 'max_look_back', label: '1 week ago', both_apply: false },
+            ],
+          },
+        ],
+      })}
     />,
   );
 
@@ -369,9 +478,7 @@ test('no dataset list when none is stricter', () => {
   render(
     <Harness
       global={policy({ max_span: rule(4, 'P1W') })}
-      datasets={[
-        { id: 1, name: 'Calls', policy: policy({ max_span: rule(1, 'P1Y') }) },
-      ]}
+      server={() => ({ dataset_rules: [] })}
     />,
   );
 
@@ -391,7 +498,15 @@ test.each(['dashboard', 'dataset'] as const)(
 
     const region = screen.getByRole('region', { name: 'Time range limits' });
     expect(region).toHaveAttribute('aria-busy', 'true');
-    rerender(<Harness level={level} global={global} />);
+    rerender(
+      <Harness
+        level={level}
+        global={global}
+        server={edited =>
+          edited.max_span?.quantity === 13 ? longerThanAdmin('12 weeks') : {}
+        }
+      />,
+    );
     expect(region).not.toHaveAttribute('aria-busy');
     expect(screen.getAllByRole('columnheader')).toHaveLength(4);
     ['Longest range', 'Earliest start', 'Latest end'].forEach(label => {
@@ -482,6 +597,19 @@ test('an hour limit under a day-based global is accepted until it gets longer', 
     <Harness
       global={policy({ max_span: rule(3, 'P1M') })}
       eligibleTimeGrains={GRAINS}
+      server={edited =>
+        edited.max_span?.time_grain === 'PT1H' &&
+        edited.max_span.quantity > 2136
+          ? longerThanAdmin('3 months')
+          : {
+              field_errors: {},
+              effective_labels: effectiveLabels({
+                max_span: edited.max_span
+                  ? `${edited.max_span.quantity} hours`
+                  : '3 months',
+              }),
+            }
+      }
     />,
   );
 
@@ -626,6 +754,9 @@ test('dataset level copy and rules', async () => {
       level="dataset"
       global={policy({ max_span: rule(12, 'P1W') })}
       stored={policy({ max_span: rule(12, 'P1W') })}
+      server={edited =>
+        edited.max_span?.quantity === 13 ? longerThanAdmin('12 weeks') : {}
+      }
     />,
   );
 
@@ -653,7 +784,20 @@ test('dataset level copy and rules', async () => {
   unmount();
 
   const second = render(
-    <Harness level="dataset" global={policy({ max_span: rule(1, 'P1Y') })} />,
+    <Harness
+      level="dataset"
+      global={policy({ max_span: rule(1, 'P1Y') })}
+      server={edited =>
+        edited.max_span?.quantity === 366
+          ? longerThanAdmin('1 year')
+          : {
+              effective_labels: effectiveLabels({
+                max_span:
+                  edited.max_span?.quantity === 90 ? '90 days' : '1 year',
+              }),
+            }
+      }
+    />,
   );
   await setQuantity('Longest range', '366');
   await pickUnit('Longest range', 'Day');
@@ -731,6 +875,7 @@ test('dataset with no time column shows the stored value, disabled', () => {
       global={policy({ max_span: rule(12, 'P1W') })}
       stored={policy({ max_span: rule(4, 'P1W') })}
       initial={toDraft(policy({ max_span: rule(9, 'P1W') }))}
+      effectiveLabels={effectiveLabels({ max_span: '4 weeks' })}
     />,
   );
 
@@ -799,18 +944,6 @@ const ABANDON = refused(2, 'Abandon trend', null, {
   message: UNBOUNDED,
 });
 
-const NINETY_DAYS = policy({ max_span: rule(90, 'P1D') });
-
-const checked = (
-  result: Partial<SaveCheckResult>,
-  checkedPolicy: Policy | null = NINETY_DAYS,
-  state: SaveCheck['state'] = 'done',
-): SaveCheck => ({
-  state,
-  result: { charts: [], filters: [], unlimited: [], unchecked: [], ...result },
-  checkedPolicy,
-});
-
 const warning = () =>
   screen
     .getAllByRole('alert')
@@ -831,7 +964,10 @@ test('charts warning names the too-long charts in one sentence', () => {
     <Harness
       global={global}
       stored={NINETY_DAYS}
-      saveCheck={checked({ charts: [CALLS, ABANDON] })}
+      saveCheck={checked({
+        charts: [CALLS, ABANDON],
+        span_label: '90 days',
+      })}
     />,
     { useRouter: true },
   );
@@ -861,7 +997,7 @@ test('charts warning names the too-long charts in one sentence', () => {
     <Harness
       global={global}
       stored={NINETY_DAYS}
-      saveCheck={checked({ charts: [CALLS] })}
+      saveCheck={checked({ charts: [CALLS], span_label: '90 days' })}
     />,
   );
   expect(
@@ -876,7 +1012,7 @@ test('charts warning names the too-long charts in one sentence', () => {
     <Harness
       global={null}
       stored={lookBack}
-      saveCheck={checked({ charts: [ABANDON] }, lookBack)}
+      saveCheck={checked({ charts: [ABANDON], span_label: null }, lookBack)}
     />,
   );
   expect(within(warning()).getByText(DASHBOARD_HEADING)).toBeInTheDocument();
@@ -886,32 +1022,19 @@ test('charts warning names the too-long charts in one sentence', () => {
 
 test('charts warning sentence forms', () => {
   const sentence = /use(s)? (its|their) own time range, longer than/;
-  const cases: [
-    string,
-    Policy | null,
-    Policy | null,
-    SaveCheckChart[],
-    boolean,
-  ][] = [
-    ['global only', policy({ max_span: rule(1, 'P1Y') }), null, [CALLS], true],
-    [
-      'both enforced',
-      policy({ max_span: rule(3, 'P1M') }),
-      NINETY_DAYS,
-      [CALLS],
-      false,
-    ],
+  // The server's span label: `null` when no single span applies.
+  const cases: [string, string | null, SaveCheckChart[], boolean][] = [
+    ['global only', '1 year', [CALLS], true],
+    ['both enforced', null, [CALLS], false],
     [
       "a dataset's span",
-      null,
-      NINETY_DAYS,
+      '90 days',
       [refused(3, 'Agent load', 'Last year', { source: 'dataset' })],
       false,
     ],
     [
       'a look-back failure',
-      null,
-      NINETY_DAYS,
+      '90 days',
       [
         refused(4, 'Old calls', 'Last year', {
           reason_code: 'MAX_LOOK_BACK_EXCEEDED',
@@ -922,18 +1045,16 @@ test('charts warning sentence forms', () => {
     ],
     [
       'a comparison',
-      null,
-      NINETY_DAYS,
+      '90 days',
       [refused(5, 'Revenue', 'Last year', { time_offset: '1 year ago' })],
       false,
     ],
   ];
-  cases.forEach(([name, global, checkedPolicy, charts, expectedHeading]) => {
+  cases.forEach(([name, spanLabel, charts, expectedHeading]) => {
     const { unmount } = render(
       <Harness
-        global={global}
-        stored={checkedPolicy ?? policy()}
-        saveCheck={checked({ charts }, checkedPolicy)}
+        stored={NINETY_DAYS}
+        saveCheck={checked({ charts, span_label: spanLabel })}
       />,
       { useRouter: true },
     );
@@ -942,12 +1063,16 @@ test('charts warning sentence forms', () => {
     unmount();
   });
 
-  // The heading uses the policy the result was checked with, not the edited one.
+  // The heading names the span of the checked result, not the edited one.
   render(
     <Harness
       global={null}
       initial={toDraft(policy({ max_span: rule(120, 'P1D') }))}
-      saveCheck={checked({ charts: [CALLS] }, NINETY_DAYS, 'checking')}
+      saveCheck={checked(
+        { charts: [CALLS], span_label: '90 days' },
+        NINETY_DAYS,
+        'checking',
+      )}
     />,
     { useRouter: true },
   );
@@ -1204,6 +1329,9 @@ test('hidden with field errors', async () => {
       global={global}
       initial={toDraft(policy({ max_span: rule(20, 'P1W') }))}
       saveCheck={checked({ charts: [CALLS] }, null)}
+      server={edited =>
+        edited.max_span?.quantity === 20 ? longerThanAdmin('12 weeks') : {}
+      }
     />,
     { useRouter: true },
   );
@@ -1356,7 +1484,15 @@ test('a11y: the section Alerts hide their icons', () => {
     <Harness
       global={policy({ max_span: rule(30, 'P1D') })}
       stored={policy({ max_span: rule(2, 'P1M') })}
-      needsReview={[{ rule: 'max_span', reason: 'LOOSER_THAN_GLOBAL' }]}
+      needsReview={[
+        {
+          rule: 'max_span',
+          reason: 'LOOSER_THAN_GLOBAL',
+          global_applies: true,
+          global_label: '30 days',
+          level_label: '2 months',
+        },
+      ]}
       key="stale"
     />,
   );
@@ -1390,7 +1526,26 @@ test.each(['dashboard', 'dataset'] as const)(
 );
 
 test('each field error sits under its own field, without the rule name, and is announced', async () => {
-  render(<Harness global={policy({ max_span: rule(12, 'P1W') })} />);
+  const EARLIER = "Can't be earlier than the admin limit (6 hours ago)";
+  render(
+    <Harness
+      global={policy({
+        max_span: rule(12, 'P1W'),
+        max_look_back: rule(6, 'PT1H'),
+      })}
+      stored={policy({ max_look_back: rule(1, 'P1D') })}
+      server={edited => ({
+        field_errors: {
+          ...(edited.max_span?.quantity === 13
+            ? longerThanAdmin('12 weeks').field_errors
+            : {}),
+          ...(edited.max_look_back?.quantity === 2
+            ? { 'max_look_back.time_grain': EARLIER }
+            : {}),
+        },
+      })}
+    />,
+  );
   expect(screen.queryAllByRole('alert')).toHaveLength(0);
 
   await setQuantity('Longest range', '13');
@@ -1399,7 +1554,7 @@ test('each field error sits under its own field, without the rule name, and is a
   const spanError = await screen.findByText(
     "Can't be longer than the admin limit (12 weeks)",
   );
-  const unitError = await screen.findByText('Select a unit.');
+  const unitError = await screen.findByText(EARLIER);
 
   expect(screen.getAllByRole('alert')).toEqual([spanError, unitError]);
   expect(spanError).toHaveAttribute(
@@ -1413,17 +1568,29 @@ test('each field error sits under its own field, without the rule name, and is a
   expect(spanError).toHaveTextContent(
     /^Can't be longer than the admin limit \(12 weeks\)$/,
   );
-  expect(unitError).toHaveTextContent(/^Select a unit\.$/);
+  expect(unitError).toHaveTextContent(
+    /^Can't be earlier than the admin limit \(6 hours ago\)$/,
+  );
   expectErrorUnderField(quantity('Longest range'), spanError);
   expectErrorUnderField(unit('Earliest start'), unitError);
   expect(
-    within(row(/^Longest range/)).queryByText('Select a unit.'),
+    within(row(/^Longest range/)).queryByText(/Can't be earlier than/),
   ).toBeNull();
   expect(
     within(row(/^Earliest start/)).queryByText(/Can't be longer than/),
   ).toBeNull();
   expect(unit('Longest range')).not.toHaveAttribute('aria-invalid');
   expect(quantity('Earliest start')).not.toHaveAttribute('aria-invalid');
+
+  // A shape error the form finds alone holds the save check back.
+  await setQuantity('Latest end', '2');
+  const shapeError = await screen.findByText('Select a unit.');
+  expect(shapeError).toHaveAttribute(
+    'id',
+    'time-range-limits-max_look_forward-time_grain-error',
+  );
+  expectErrorUnderField(unit('Latest end'), shapeError);
+  expect(screen.getAllByRole('alert')).toEqual([shapeError]);
 });
 
 test('a successful Retry focuses the region, a failed one the new Retry', async () => {
@@ -1488,6 +1655,11 @@ test('the Rule column has a description under each label; Effective stays plain 
         max_look_back: rule(2, 'P1Y'),
         max_look_forward: rule(1, 'P1W'),
       })}
+      effectiveLabels={effectiveLabels({
+        max_span: '1 year',
+        max_look_back: '2 years ago',
+        max_look_forward: '1 week from now',
+      })}
     />,
   );
 
@@ -1511,6 +1683,16 @@ test('values read as "… ago", "… from now", "Today"', () => {
         max_look_back: rule(2, 'P1Y'),
         max_look_forward: rule(1, 'P1W'),
       })}
+      globalLabels={globalLabels({
+        max_span: '1 year',
+        max_look_back: '2 years ago',
+        max_look_forward: '1 week from now',
+      })}
+      effectiveLabels={effectiveLabels({
+        max_span: '1 year',
+        max_look_back: '2 years ago',
+        max_look_forward: '1 week from now',
+      })}
     />,
   );
   expect(cells(/Longest range/)[1]).toHaveTextContent(/^1 year$/);
@@ -1523,6 +1705,10 @@ test('values read as "… ago", "… from now", "Today"', () => {
       global={policy({
         max_look_back: rule(0, 'P1D'),
         max_look_forward: rule(0, 'P1D'),
+      })}
+      globalLabels={globalLabels({
+        max_look_back: 'Today',
+        max_look_forward: 'Today',
       })}
       key="zero"
     />,
@@ -1620,7 +1806,10 @@ test('the warning Alert explains the affected charts', () => {
     <Harness
       global={policy({ max_span: rule(1, 'P1Y') })}
       stored={NINETY_DAYS}
-      saveCheck={checked({ charts: [CALLS, ABANDON] })}
+      saveCheck={checked({
+        charts: [CALLS, ABANDON],
+        span_label: '90 days',
+      })}
     />,
     { useRouter: true },
   );
@@ -1784,24 +1973,4 @@ test('the chart links are antd links that open in a new tab', () => {
   links.forEach(link => {
     expect(link).toHaveAttribute('target', '_blank');
   });
-});
-
-test('an unavailable dataset policy does not prevent editing dashboard limits', () => {
-  render(
-    <Harness
-      onChange={jest.fn()}
-      datasets={[
-        {
-          id: 7,
-          name: 'Unavailable',
-          policy: null,
-          error: {
-            message: 'Policy unavailable',
-            error_type: 'TIME_RANGE_LIMIT_ERROR',
-          },
-        },
-      ]}
-    />,
-  );
-  expect(screen.getAllByRole('table').length).toBeGreaterThan(0);
 });

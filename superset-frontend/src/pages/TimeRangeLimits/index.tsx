@@ -33,7 +33,6 @@ import {
 import SubMenu from 'src/features/home/SubMenu';
 import { limitAlertIcon } from 'src/components/TimeRangeLimits/limitAlertIcon';
 import {
-  describeRuleValue,
   RULE_NAMES,
   RuleName,
   RuleValue,
@@ -44,6 +43,8 @@ import {
 interface LimitsPayload {
   policy: Record<RuleName, RuleValue | null>;
   display_labels: Record<RuleName, string | null>;
+  /** Each rule as the limits editors show it, e.g. "2 years ago". */
+  editor_labels?: Record<RuleName, string | null>;
   eligible_time_grains: { value: string; label: string }[];
 }
 
@@ -205,17 +206,12 @@ export default function TimeRangeLimits() {
             </Flex>
             <Divider />
             <Descriptions layout="vertical" column={2} colon={false}>
-              {RULE_NAMES.map(name => {
-                const rule = payload.policy[name];
-                const duration = payload.display_labels[name];
-                return (
-                  <Descriptions.Item key={name} label={ruleLabels[name]}>
-                    {rule && duration
-                      ? describeRuleValue(name, rule, duration)
-                      : t('No limit')}
-                  </Descriptions.Item>
-                );
-              })}
+              {RULE_NAMES.map(name => (
+                <Descriptions.Item key={name} label={ruleLabels[name]}>
+                  {(payload.policy[name] && payload.editor_labels?.[name]) ||
+                    t('No limit')}
+                </Descriptions.Item>
+              ))}
               <Descriptions.Item label={t('Dashboard editors')}>
                 {t('Can make limits stricter, never looser')}
               </Descriptions.Item>

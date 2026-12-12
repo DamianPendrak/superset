@@ -89,8 +89,6 @@ export function useExploreLimitsRun(props: ExploreViewContainerProps) {
     force: props.force,
     controls: props.controls,
     limits: props.timeRangeLimits,
-    datasetName:
-      props.datasource.datasource_name ?? props.datasource.name ?? '',
   });
   // The guards read the request at call time, not the last render's key.
   const currentCheckKey = () =>

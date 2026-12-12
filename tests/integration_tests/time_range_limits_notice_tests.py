@@ -185,9 +185,14 @@ class TestEditorNotice(LimitsTestCase):
         db.session.commit()
 
     def notice(self, **kwargs: Any) -> Any:
+        """The notice's kind; a notice always names the global limits in words."""
         response = self.client.get(self.url, **kwargs)
         assert response.status_code == 200, response.data
-        return response.json["result"]["editor_notice"]
+        notice = response.json["result"]["editor_notice"]
+        if notice is None:
+            return None
+        assert notice["limits"], notice
+        return {"kind": notice["kind"]}
 
     def notice_of(self, username: str, password: str = PASSWORD) -> Any:
         self.login(username, password)

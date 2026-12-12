@@ -20,7 +20,6 @@ import thunk from 'redux-thunk';
 import { Provider } from 'react-redux';
 import configureMockStore from 'redux-mock-store';
 import fetchMock from 'fetch-mock';
-import rison from 'rison';
 import {
   render,
   screen,
@@ -28,6 +27,7 @@ import {
   waitFor,
   within,
 } from 'spec/helpers/testing-library';
+import { mockTimeRangeCheck } from 'spec/helpers/timeRangeLimitsServer';
 import DateFilterLabel from '..';
 import { DateFilterTestKey } from '../utils';
 
@@ -47,18 +47,10 @@ const SERVER: Record<string, [string, string]> = {
 beforeAll(() => fetchMock.mockGlobal());
 afterAll(() => fetchMock.hardReset());
 beforeEach(() => {
-  fetchMock.get('glob:*/api/v1/time_range/*', ({ url }: { url: string }) => {
-    const items: { timeRange: string }[] = rison.decode(
-      new URL(url).searchParams.get('q')!,
-    );
-    return {
-      result: items.map(({ timeRange }) => ({
-        since: SERVER[timeRange]?.[0] ?? '2025-05-30T00:00:00',
-        until: SERVER[timeRange]?.[1] ?? '2025-05-31T00:00:00',
-        timeRange,
-      })),
-    };
-  });
+  mockTimeRangeCheck(timeRange => ({
+    since: SERVER[timeRange]?.[0] ?? '2025-05-30T00:00:00',
+    until: SERVER[timeRange]?.[1] ?? '2025-05-31T00:00:00',
+  }));
 });
 afterEach(() => fetchMock.clearHistory().removeRoutes());
 

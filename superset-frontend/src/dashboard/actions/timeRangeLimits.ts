@@ -44,7 +44,6 @@ import {
   type ChartRangeFailure,
   type ChartRangesCall,
   type ChartRangesEntry,
-  type ChartRangesLevels,
   type DashboardLimitsPayload,
   LIMIT_REQUEST_OPTIONS,
 } from 'src/utils/timeRangeLimits';
@@ -268,6 +267,7 @@ async function chartRangesEntry(
   key: string,
   formData: ChartFormData,
   ownState: JsonObject,
+  openTimeFilter: boolean,
 ): Promise<ChartRangesEntry> {
   const queryContext = await buildV1ChartDataPayload({
     formData: formData as QueryFormData,
@@ -278,7 +278,11 @@ async function chartRangesEntry(
     ownState,
     cachedChanges: {},
   });
-  return { key, query_context: queryContext };
+  return {
+    key,
+    query_context: queryContext,
+    ...(openTimeFilter && { open_time_filter: true }),
+  };
 }
 
 /**
@@ -309,14 +313,6 @@ function hasNoRule(
     }),
   );
 }
-
-const levelsOf = (
-  payload: DashboardLimitsPayload | null,
-): ChartRangesLevels => ({
-  global: payload?.global ?? null,
-  dashboard: payload?.dashboard ?? null,
-  datasets: payload?.datasets ?? [],
-});
 
 const activeFiltersOf = (state: LimitsState) =>
   getAllActiveFilters({
@@ -482,7 +478,12 @@ function runChartRangesCheck(
     }
     lastKey += 1;
     const key = String(lastKey);
-    const entry = chartRangesEntry(key, formData, ownState).catch(() => null);
+    const entry = chartRangesEntry(
+      key,
+      formData,
+      ownState,
+      openFilterId !== null,
+    ).catch(() => null);
     const calls = await queueChartRanges(entry);
     const built = await entry;
 
@@ -507,8 +508,6 @@ function runChartRangesCheck(
     }
     const judgement = judgeChartRanges(
       calls.filter(call => call.keys.includes(key)),
-      levelsOf(state.timeRangeLimits.payload),
-      openFilterId === null ? undefined : key,
     )[key] ?? { status: 'unavailable' };
 
     if (
@@ -578,8 +577,8 @@ function runChartRangesCheck(
 
 /**
  * Check one chart's request before it runs: its ranges from the chart ranges
- * endpoint (one call per tick for every chart that asks), judged with the
- * chart's own levels. Resolves `true` only when the request may be sent. A
+ * endpoint (one call per tick for every chart that asks), judged there with
+ * the chart's own levels. Resolves `true` only when the request may be sent. A
  * chart the server rejected keeps its rejection while its ranges still fail.
  * The same check asked again while it runs gets the running one. With
  * `keepHold`, while the limits are loading or failed, the chart's hold changes

@@ -25,7 +25,7 @@ import {
 } from 'spec/helpers/testing-library';
 import { INVALID_DATE } from '@superset-ui/chart-controls';
 import { extendedDayjs } from '@superset-ui/core/utils/dates';
-import type { EffectiveLimits } from 'src/utils/timeRangeLimits';
+import type { DayLimits } from 'src/utils/timeRangeLimits';
 import TimeOffsetControls, {
   TimeOffsetControlsProps,
 } from './TimeOffsetControl';
@@ -74,8 +74,7 @@ test('Dayjs should return "Invalid date" when parsing an invalid date string', (
   expect(invalidDate.format()).toBe(INVALID_DATE);
 });
 
-const EARLIEST_START: EffectiveLimits = {
-  maxSpan: [],
+const EARLIEST_START: DayLimits = {
   earliestStart: {
     value: extendedDayjs.utc('2022-12-15T00:00:00'),
     limit: {
@@ -85,12 +84,14 @@ const EARLIEST_START: EffectiveLimits = {
       count: 1,
       unit: 'year',
       subDay: false,
+      label: '2 years',
     },
+    dayReason: 'Before the earliest start allowed (Dec 15, 2022)',
   },
   latestEnd: null,
 };
 
-const renderOffset = (dayLimits?: EffectiveLimits) => {
+const renderOffset = (dayLimits?: DayLimits) => {
   const store = mockStore({
     explore: {
       form_data: {

@@ -49,11 +49,16 @@ from superset.time_range_limits.enforcement import (
     time_filter_value,
 )
 from superset.time_range_limits.policy import (
+    _can_read_dashboard_dataset,
     checked_policy,
     copy_relative_time_range,
+    dataset_rule_notes,
     date_range_failure,
     DateRangeFailure,
+    editor_effective_labels,
+    editor_field_errors,
     FEATURE_FLAG,
+    limits_shape_error,
     load_dataset_limits,
     load_global_limits,
     load_level,
@@ -61,8 +66,10 @@ from superset.time_range_limits.policy import (
     policy_errors,
     resolve_time_range_limits,
     ResolvedTimeRangeLimits,
+    single_span_label,
     stored_limits,
     TimeRangeLimits,
+    TimeRangeLimitsInvalidError,
     TimeRangeLimitsUnavailableError,
 )
 from superset.utils import json
@@ -161,6 +168,66 @@ def proposed_policy(
     if errors:
         raise ProposedPolicyError(422, errors)
     return policy
+
+
+def dashboard_dataset_policies(
+    dashboard: Dashboard,
+) -> list[tuple[str, TimeRangeLimits | None]]:
+    """
+    The name and policy of each chart dataset of ``dashboard`` the user can
+    read, by ID, as the dashboard limits GET lists them; one whose policy
+    can't be loaded is left out.
+    """
+    from superset.connectors.sqla.models import SqlaTable
+
+    policies: list[tuple[str, TimeRangeLimits | None]] = []
+    tables = sorted(
+        (ds for ds in dashboard.datasources if isinstance(ds, SqlaTable)),
+        key=attrgetter("id"),
+    )
+    for table in tables:
+        if not _can_read_dashboard_dataset(table, dashboard):
+            continue
+        try:
+            policies.append((table.table_name, load_dataset_limits(table)))
+        except TimeRangeLimitsUnavailableError:
+            continue
+    return policies
+
+
+def editor_summary(
+    args: dict[str, Any],
+    stored_text: str | None,
+    global_limits: TimeRangeLimits | None,
+    load_stored: Callable[[], TimeRangeLimits | None],
+    datasets: Sequence[tuple[str, TimeRangeLimits | None]] | None = None,
+) -> dict[str, Any]:
+    """
+    What a limits editor shows for the request's ``policy`` (else the stored
+    one from ``load_stored``), in its own words: ``field_errors`` by
+    ``<rule>.<field>``, only for rules that differ from the level's stored
+    policy in ``stored_text``; ``effective_labels``, what it and the global
+    policy enforce together per rule; ``span_label``, the one span they
+    enforce, if one; and with ``datasets``, the dashboard's ``dataset_rules``.
+    A policy that isn't one raises ``ProposedPolicyError`` (400), as the
+    limits PUT answers it.
+    """
+    if "policy" in args:
+        try:
+            policy = parse_time_range_limits(args["policy"])
+        except TimeRangeLimitsInvalidError as ex:
+            raise ProposedPolicyError(400, limits_shape_error("policy", ex)) from ex
+        errors = editor_field_errors(policy, stored_limits(stored_text), global_limits)
+    else:
+        policy, errors = load_stored(), {}
+    summary: dict[str, Any] = {
+        "field_errors": errors,
+        "effective_labels": editor_effective_labels(global_limits, policy),
+        "span_label": single_span_label(global_limits, policy),
+    }
+    if datasets is not None:
+        summary["dataset_rules"] = dataset_rule_notes(datasets, global_limits, policy)
+    return summary
 
 
 def _chart_entry(chart: Slice) -> dict[str, Any]:
@@ -398,7 +465,8 @@ def filter_default_errors(
     return errors
 
 
-def _empty() -> dict[str, list[dict[str, Any]]]:
+def empty_save_check() -> dict[str, list[dict[str, Any]]]:
+    """A save check that lists nothing."""
     return {"charts": [], "filters": [], "unlimited": [], "unchecked": []}
 
 
@@ -597,7 +665,7 @@ def dashboard_save_check(
     dimension, is in ``unlimited`` when a limit applies, and one whose query
     can't be built is in ``unchecked``.
     """
-    result = _empty()
+    result = empty_save_check()
     if charts is None:
         charts = list(dashboard.slices)
     limited = (
@@ -676,7 +744,7 @@ def dataset_save_check(
     ``DATASET_SAVE_CHECK_MAX_CHARTS`` charts are checked; ``truncated`` says the dataset
     has more. A dataset with no temporal column has nothing to check.
     """
-    result = _empty()
+    result = empty_save_check()
     if not has_temporal_column(dataset):
         return {**result, "truncated": False}
     limits = resolve_time_range_limits(

@@ -34,6 +34,16 @@ import {
   waitFor,
   within,
 } from 'spec/helpers/testing-library';
+import {
+  CHECK_URL,
+  lookBackFailure,
+  mockTimeRangeCheck,
+  serverBound,
+  serverLimit,
+  serverLimits,
+  spanFailure,
+  unboundedFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
 import { DateFilterTestKey } from 'src/explore/components/controls/DateFilterControl/utils';
 import TimeFilterPlugin from './TimeFilterPlugin';
 import { PluginFilterTimeProps } from './types';
@@ -65,6 +75,56 @@ beforeEach(() => {
 });
 afterEach(() => {
   fetchMock.clearHistory().removeRoutes();
+});
+
+const SPAN = serverLimit(3, 'P1M', '3 months', 'dashboard');
+const LOOK_BACK = serverLimit(13, 'P1M', '13 months', 'dashboard');
+const LOOK_FORWARD = serverLimit(0, 'P1D', '0 days', 'dashboard');
+const LIMIT_TEXT = {
+  span: { limit: SPAN, start: '2025-02-28T00:00:00' },
+  parts: 'up to 3 months, within the last 13 months, no future dates',
+  line: 'Limit on this dashboard: up to 3 months, within the last 13 months, no future dates.',
+  dashboardLine:
+    'Limit on this dashboard: up to 3 months, within the last 13 months, no future dates',
+};
+
+/* The server's verdict on each range under the dashboard's limits. */
+const FAILURES: Record<string, ReturnType<typeof spanFailure>[]> = {
+  'No filter': [unboundedFailure()],
+  'Last year': [spanFailure(SPAN, '12 months')],
+  '2023-01-01 : 2023-02-01': [
+    lookBackFailure(LOOK_BACK, 'Apr 30, 2024 (13 months ago)'),
+  ],
+};
+
+beforeEach(() => {
+  mockTimeRangeCheck(
+    timeRange => {
+      const [since, until] = SERVER[timeRange] ?? ['', ''];
+      return {
+        since: since || null,
+        until: until || null,
+        failures: FAILURES[timeRange] ?? [],
+        ...LIMIT_TEXT,
+      };
+    },
+    {
+      limits: serverLimits({
+        maxSpan: [SPAN],
+        earliestStart: serverBound(
+          '2024-04-30T00:00:00',
+          LOOK_BACK,
+          'Before the earliest start allowed (Apr 30, 2024)',
+        ),
+        latestEnd: serverBound(
+          '2025-06-01T00:00:00',
+          LOOK_FORWARD,
+          'After today',
+        ),
+        ...LIMIT_TEXT,
+      }),
+    },
+  );
 });
 
 const LIMITS: TimeRangeLimits = {
@@ -225,14 +285,14 @@ test('limits that arrive late are checked against the current value', async () =
 });
 
 test('limits on: a failed check is not cached, so the same value is checked again after it', async () => {
-  const realGet = SupersetClient.get.bind(SupersetClient);
+  const realPost = SupersetClient.post.bind(SupersetClient);
   let down = true;
-  const get = jest
-    .spyOn(SupersetClient, 'get')
+  const post = jest
+    .spyOn(SupersetClient, 'post')
     .mockImplementation(request =>
       down
         ? Promise.reject({ error: 'Request timed out', statusText: 'timeout' })
-        : realGet(request),
+        : realPost(request),
     );
   const state: FilterState = { value: 'Last month' };
   const { setDataMask, rerender } = renderPlugin(LIMITS, state);
@@ -242,33 +302,34 @@ test('limits on: a failed check is not cached, so the same value is checked agai
     validateStatus: 'error',
     limitInvalid: true,
   });
-  const requests = get.mock.calls.length;
+  const requests = post.mock.calls.length;
   down = false;
 
   rerender(LIMITS, { ...state, limitInvalid: true });
 
   await waitFor(() => expect(setDataMask).toHaveBeenCalledTimes(2));
-  expect(get.mock.calls.length).toBeGreaterThan(requests);
+  expect(post.mock.calls.length).toBeGreaterThan(requests);
   expect(setDataMask).toHaveBeenLastCalledWith({
     extraFormData: { time_range: 'Last month' },
     filterState: { value: 'Last month' },
   });
-  get.mockRestore();
+  post.mockRestore();
 });
 
 test('limits on: a checked result is still reused for the same value', async () => {
-  const get = jest.spyOn(SupersetClient, 'get');
+  const post = jest.spyOn(SupersetClient, 'post');
   const state: FilterState = { value: 'Last month' };
   const { setDataMask, rerender } = renderPlugin(LIMITS, state);
 
   await waitFor(() => expect(setDataMask).toHaveBeenCalledTimes(1));
-  const requests = get.mock.calls.length;
+  const requests = post.mock.calls.length;
+  expect(requests).toBeGreaterThan(0);
 
   rerender(LIMITS, { ...state, limitInvalid: true });
 
   await waitFor(() => expect(setDataMask).toHaveBeenCalledTimes(2));
-  expect(get.mock.calls.length).toBe(requests);
-  get.mockRestore();
+  expect(post.mock.calls.length).toBe(requests);
+  post.mockRestore();
 });
 
 test('limits on: the filter error shows under the picker', async () => {
@@ -528,7 +589,7 @@ test('without form data, the plugin renders nothing and does not throw', () => {
 
 test('a failed range lookup shows a control-only message without claiming chart queries are paused', async () => {
   fetchMock.removeRoutes();
-  fetchMock.get('glob:*/api/v1/time_range/*', { status: 500, body: {} });
+  fetchMock.post(CHECK_URL, { status: 500, body: {} });
   const state: FilterState = { value: 'Last month' };
   const { setDataMask, rerender } = renderPlugin(LIMITS, state);
 

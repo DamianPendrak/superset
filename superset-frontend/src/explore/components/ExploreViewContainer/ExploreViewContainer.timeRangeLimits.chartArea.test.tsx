@@ -24,6 +24,7 @@ import type { ExploreTimeRangeLimits } from 'src/explore/actions/timeRangeLimits
 
 import {
   chartDataCalls,
+  chartRangesAnswer,
   checkCalls,
   checked,
   clearServer,
@@ -254,19 +255,26 @@ const SPAN_60 = {
   max_look_forward: null,
 };
 
+// The admin limit tightens to 30 days between the first check and the run:
+// the check passes the range, the run gets a time range 400 and every check
+// after it refuses the range, until `restore` puts the 60 days back.
 async function renderRefused() {
   const limits = { policy: SPAN_30 };
   const server400 = { on: true };
   fetchMock.removeRoutes();
-  mockRoutes(() =>
-    server400.on
-      ? RANGE_REJECTED
-      : { result: [{ data: [], colnames: [], coltypes: [], rowcount: 0 }] },
+  mockRoutes(
+    () =>
+      server400.on
+        ? RANGE_REJECTED
+        : { result: [{ data: [], colnames: [], coltypes: [], rowcount: 0 }] },
+    () =>
+      chartRangesAnswer(
+        server400.on && chartDataCalls() > 0 ? LAST_45_DAYS : LAST_WEEK,
+      ),
   );
   fetchMock.get(EXPLORE_GET, () => ({
     result: { time_range_limits: { global: limits.policy, dataset: null } },
   }));
-  server.answer = LAST_45_DAYS;
   const { store } = renderExplore(
     state({
       limits: {

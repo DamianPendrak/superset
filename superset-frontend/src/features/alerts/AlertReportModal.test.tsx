@@ -22,6 +22,7 @@ import {
   ErrorTypeEnum,
   FeatureFlag,
   isFeatureEnabled,
+  type Level,
 } from '@superset-ui/core';
 import {
   act,
@@ -34,6 +35,13 @@ import {
   fireEvent,
 } from 'spec/helpers/testing-library';
 import reducerIndex from 'spec/helpers/reducerIndex';
+import {
+  mockTimeRangeCheck,
+  serverLimit,
+  serverLimits,
+  spanFailure,
+  unboundedFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
 import { buildErrorTooltipMessage } from './buildErrorTooltipMessage';
 import AlertReportModal, { AlertReportModalProps } from './AlertReportModal';
 import * as navigationUtils from 'src/utils/navigationUtils';
@@ -5378,11 +5386,79 @@ test('dashboard picker marks drafts without marking published dashboards', async
 
 const TWO_YEARS = '2024-11-23T00:00:00 : 2026-11-23T00:00:00';
 const LIMIT_ERROR_ID = 'NATIVE_FILTER-time-limit-error';
-const RESOLVED_RANGES: Record<string, { since: string; until: string }> = {
-  [TWO_YEARS]: { since: '2024-11-23T00:00:00', until: '2026-11-23T00:00:00' },
-  'Last month': { since: '2026-10-23T00:00:00', until: '2026-11-23T00:00:00' },
-  'today : now': { since: '2026-11-23T00:00:00', until: '2026-11-23T12:00:00' },
+const RESOLVED_RANGES: Record<
+  string,
+  { since: string; until: string; days: number }
+> = {
+  [TWO_YEARS]: {
+    since: '2024-11-23T00:00:00',
+    until: '2026-11-23T00:00:00',
+    days: 730,
+  },
+  'Last month': {
+    since: '2026-10-23T00:00:00',
+    until: '2026-11-23T00:00:00',
+    days: 31,
+  },
+  'today : now': {
+    since: '2026-11-23T00:00:00',
+    until: '2026-11-23T12:00:00',
+    days: 0.5,
+  },
 };
+
+// The span rule the server applies for the levels a check sends: every rule
+// in this file is a whole number of days, so the shortest one binds.
+const bindingSpan = (levels: Level[]) => {
+  const spans = levels.flatMap(({ source, policy }) =>
+    policy?.max_span ? [{ source, days: policy.max_span.quantity }] : [],
+  );
+  if (!spans.length) {
+    return null;
+  }
+  const { source, days } = spans.reduce((tightest, item) =>
+    item.days < tightest.days ? item : tightest,
+  );
+  return serverLimit(days, 'P1D', `${days} days`, source);
+};
+
+const limitsFor = (levels: Level[]) => {
+  const limit = bindingSpan(levels);
+  return limit
+    ? serverLimits({
+        maxSpan: [limit],
+        parts: `up to ${limit.label}`,
+        line: `Limit: up to ${limit.label}.`,
+        dashboardLine: `Limit on this dashboard: up to ${limit.label}`,
+      })
+    : serverLimits();
+};
+
+// What `POST /api/v1/time_range_limits/check/` answers for the report's time
+// ranges, judged with the levels the picker sends.
+const mockReportTimeRangeCheck = () =>
+  mockTimeRangeCheck(
+    (timeRange, levels) => {
+      if (timeRange === 'No filter') {
+        return { since: null, until: null, failures: [unboundedFailure()] };
+      }
+      const range = RESOLVED_RANGES[timeRange];
+      if (!range) {
+        return { since: '', until: '' };
+      }
+      const limit = bindingSpan(levels);
+      return {
+        since: range.since,
+        until: range.until,
+        dashboardLine: limitsFor(levels).dashboard_line,
+        failures:
+          limit && range.days > limit.quantity
+            ? [spanFailure(limit, `${range.days} days`)]
+            : [],
+      };
+    },
+    { limitsFor, today: '2026-11-23T00:00:00', now: '2026-11-23T12:00:00' },
+  );
 const limitedTimeFilter = {
   ...tabsWithFilters.result.native_filters.all[0],
   id: 'NATIVE_FILTER-time',
@@ -5505,6 +5581,7 @@ async function renderLimitedTimeFilterReport({
     },
     { name: 'limited-time-range' },
   );
+  mockReportTimeRangeCheck();
   render(
     <AlertReportModal
       {...generateMockedProps(isReport, true)}
@@ -5523,6 +5600,7 @@ const removeLimitedRoutes = () => {
     'dashboard-charts',
     'rendered-charts',
     'limited-time-range',
+    'time-range-check',
     'put-limited-report',
   ]) {
     try {

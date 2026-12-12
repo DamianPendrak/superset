@@ -20,14 +20,22 @@ import fetchMock from 'fetch-mock';
 import type { Store } from 'redux';
 import { act, waitFor } from 'spec/helpers/testing-library';
 import type { ExploreState } from 'src/explore/reducers/exploreReducer';
+import {
+  serverBound,
+  serverLimit,
+  spanFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
 
 import {
+  answerRanges,
   chartRangesAnswer,
   checkCalls,
   checked,
   clearServer,
   controls,
   DASHBOARD,
+  DAYS_30,
+  judgementOf,
   LAST_45_DAYS,
   LAST_WEEK,
   lastCheckBody,
@@ -84,6 +92,12 @@ const FAR_BACK = {
   since: '2025-04-01T00:00:00',
   until: '2025-05-31T00:00:00',
 };
+
+// What the server says of a fixed choice that shifts the range to FAR_BACK.
+const farBackFailure = (offset: string) =>
+  spanFailure(DAYS_30, '60 days', {
+    message: `Time comparison "${offset}": Range can't be longer than 30 days. This one is 60 days.`,
+  });
 
 type ChartsBody = {
   charts: {
@@ -147,24 +161,23 @@ const optionAnswers =
           const ranges = entry.key.startsWith('opt:')
             ? [
                 {
-                  ...(failing(entry) ? FAR_BACK : LAST_WEEK[0]),
+                  ...(failing(entry)
+                    ? { ...FAR_BACK, failures: [farBackFailure(offset)] }
+                    : LAST_WEEK[0]),
                   time_offset: offset,
                   source: [
                     { kind: 'time_comparison', query_index: 0, index: 0 },
                   ],
                 },
               ]
-            : server.answer.map(item => ({
-                time_offset: null,
-                source: [{ kind: 'adhoc_filter', query_index: 0, index: 0 }],
-                ...item,
-              }));
+            : server.answer;
           return {
             key: entry.key,
             status: 'ok',
-            ranges,
+            ranges: answerRanges(ranges),
             dataset_id: server.datasetId,
             dashboard_id: server.dashboardId,
+            judgement: judgementOf(ranges),
           };
         }),
       },
@@ -212,6 +225,11 @@ test('one call carries the main entry first and one entry per fixed choice, neve
 });
 
 test('the check carries the earliest start for the custom date', async () => {
+  server.earliestStart = serverBound(
+    '2024-04-30T00:00:00',
+    serverLimit(13, 'P1M', '13 months'),
+    'Before the earliest start allowed (Apr 30, 2024)',
+  );
   answerWith(optionAnswers(() => false));
   const lookBack = optionState({}, 'Last week', {
     limits: {
@@ -242,6 +260,7 @@ test('the check carries the earliest start for the custom date', async () => {
       quantity: 13,
       time_grain: 'P1M',
     }),
+    dayReason: 'Before the earliest start allowed (Apr 30, 2024)',
   });
 });
 

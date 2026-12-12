@@ -91,16 +91,20 @@ const range = (
   timeOffset: string | null = null,
 ): ChartRange => ({ since, until, time_offset: timeOffset, source });
 
+// `plainMessage`: the server's message for the range off any dashboard.
 const failure = (
   chartRange: ChartRange,
   message = "Range can't be longer than 30 days. This one is 45 days.",
   reason: ChartRangeFailure['reason'] = 'MAX_SPAN_EXCEEDED',
+  plainMessage = message,
 ): ChartRangeFailure => ({
   reason,
   rule: reason === 'UNBOUNDED_RANGE' ? null : 'max_span',
   field: 'range',
   limit: null,
   message,
+  plainMessage,
+  length: null,
   range: chartRange,
 });
 
@@ -309,12 +313,13 @@ test('timeRangeCheckErrors: a modern main range goes on its filter, a native tim
   });
 });
 
+const OPEN_TEXT = 'Choose a start and an end date. Time range limits are on.';
 const OPEN = failure(
   range(null, null, null),
   'This chart requires a bounded time range. Ask a dashboard editor to add or scope a time range filter.',
   'UNBOUNDED_RANGE',
+  OPEN_TEXT,
 );
-const OPEN_TEXT = 'Choose a start and an end date. Time range limits are on.';
 
 test('timeRangeCheckErrors: never on start_date_offset; an unnamed or unmapped source goes on the filters of a modern chart', () => {
   const errors = timeRangeCheckErrors(
@@ -451,6 +456,7 @@ test('timeRangeCheckErrors: an open end reads as the picker words it in Explore'
         ]),
         'dashboard text',
         'UNBOUNDED_RANGE',
+        'An end date is required.',
       ),
     ],
     {

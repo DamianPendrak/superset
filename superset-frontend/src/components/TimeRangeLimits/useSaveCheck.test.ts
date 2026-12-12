@@ -347,17 +347,17 @@ test('dashboardSaveCheckEnabled [failed|removing|noUnits|field error|noTimeColum
   expect(dashboardSaveCheckEnabled({ ...dashboard, state: 'loading' })).toBe(
     false,
   );
-  const looser = toDraft(policy({ max_span: rule(20, 'P1W') }));
+  // A shape error the form finds alone; the server words the comparisons.
+  const fractional = toDraft(policy({ max_span: rule(2.5, 'P1W') }));
   const fieldErrors = validateTimeRangeLimits({
-    global,
-    value: looser,
+    value: fractional,
     stored: null,
   });
   expect(Object.keys(fieldErrors)).toEqual(['max_span.quantity']);
   expect(
     dashboardSaveCheckEnabled({
       ...dashboard,
-      value: looser,
+      value: fractional,
       errors: fieldErrors,
     }),
   ).toBe(false);
@@ -408,10 +408,9 @@ test('dashboardSaveCheckEnabled [failed|removing|noUnits|field error|noTimeColum
   expect(
     datasetSaveCheckEnabled({
       ...dataset,
-      value: looser,
+      value: fractional,
       errors: validateTimeRangeLimits({
-        global,
-        value: looser,
+        value: fractional,
         stored: null,
       }),
     }),

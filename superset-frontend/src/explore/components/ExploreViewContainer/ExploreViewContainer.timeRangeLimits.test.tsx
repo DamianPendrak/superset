@@ -49,6 +49,7 @@ import {
   setSaveAction,
 } from 'src/explore/actions/exploreActions';
 import { createSlice } from 'src/explore/actions/saveModalActions';
+import { serverLimit, spanFailure } from 'spec/helpers/timeRangeLimitsServer';
 
 import {
   CHART_DATA,
@@ -328,7 +329,14 @@ test('dashboardId: the URL state is the same as with the flag off', async () => 
 
 test('dashboard level: the answer names the dashboard, one GET adds its limit', async () => {
   server.dashboardId = 7;
-  server.answer = LAST_WEEK;
+  server.answer = [
+    {
+      ...LAST_WEEK[0],
+      failures: [
+        spanFailure(serverLimit(5, 'P1D', '5 days', 'dashboard'), '7 days'),
+      ],
+    },
+  ];
   const getSpy = jest.spyOn(
     jest.requireActual('@superset-ui/core').SupersetClient,
     'get',

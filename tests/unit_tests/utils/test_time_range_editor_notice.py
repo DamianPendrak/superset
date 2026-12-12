@@ -235,6 +235,10 @@ def notice(mocker: MockerFixture, dashboard: Any, marker: Any = None) -> Any:
     return dashboard_limits_payload(dashboard, NOW)["editor_notice"], get_entry
 
 
+# The global limits of ``global_on`` in words, as the notice names them.
+GLOBAL_ON_TEXT = "up to 1 year, within the last 2 years"
+
+
 @pytest.mark.usefixtures("global_on")
 def test_payload_editor_without_a_marker(mocker: MockerFixture) -> None:
     from superset.key_value.types import KeyValueResource
@@ -243,7 +247,7 @@ def test_payload_editor_without_a_marker(mocker: MockerFixture) -> None:
     as_user(mocker, 2)
     result, get_entry = notice(mocker, edited_by(mocker, 1, 2))
 
-    assert result == {"kind": "turned_on"}
+    assert result == {"kind": "turned_on", "limits": GLOBAL_ON_TEXT}
     get_entry.assert_called_once_with(KeyValueResource.APP, _notice_key(2))
 
 
@@ -258,7 +262,7 @@ def test_payload_editor_with_the_current_marker(mocker: MockerFixture) -> None:
 def test_payload_editor_after_the_global_tightened(mocker: MockerFixture) -> None:
     as_user(mocker, 2)
     result, _ = notice(mocker, edited_by(mocker, 2), entry(stored((2, "P1Y"))))
-    assert result == {"kind": "tightened"}
+    assert result == {"kind": "tightened", "limits": GLOBAL_ON_TEXT}
 
 
 @pytest.mark.usefixtures("global_on")
@@ -266,7 +270,7 @@ def test_payload_expired_marker_is_no_marker(mocker: MockerFixture) -> None:
     as_user(mocker, 2)
     expired = entry(SPAN_AND_BACK, expires_on=datetime.now() - timedelta(days=1))
     result, _ = notice(mocker, edited_by(mocker, 2), expired)
-    assert result == {"kind": "turned_on"}
+    assert result == {"kind": "turned_on", "limits": GLOBAL_ON_TEXT}
 
 
 @pytest.mark.parametrize(
@@ -281,7 +285,7 @@ def test_payload_expired_marker_is_no_marker(mocker: MockerFixture) -> None:
 def test_payload_corrupt_marker_is_no_marker(mocker: MockerFixture, raw: bytes) -> None:
     as_user(mocker, 2)
     result, _ = notice(mocker, edited_by(mocker, 2), entry(raw))
-    assert result == {"kind": "turned_on"}
+    assert result == {"kind": "turned_on", "limits": GLOBAL_ON_TEXT}
 
 
 @pytest.mark.usefixtures("global_on")
@@ -332,7 +336,7 @@ def test_payload_editor_through_a_role_or_group(
 ) -> None:
     subjects = as_user(mocker, 2, *subject_ids)
     result, _ = notice(mocker, edited_by(mocker, 1, subject_ids[1]))
-    assert result == {"kind": "turned_on"}
+    assert result == {"kind": "turned_on", "limits": GLOBAL_ON_TEXT}
     subjects.assert_called_with(2)
 
 
@@ -343,7 +347,7 @@ def test_payload_extra_editor_from_the_resolver(mocker: MockerFixture) -> None:
     mocker.patch.dict(current_app.config, {"EXTRA_EDITORS_RESOLVER": resolver})
     as_user(mocker, 2, 20, 30)
     result, _ = notice(mocker, dashboard)
-    assert result == {"kind": "turned_on"}
+    assert result == {"kind": "turned_on", "limits": GLOBAL_ON_TEXT}
     resolver.assert_called_once_with(dashboard)
 
 

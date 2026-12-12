@@ -28,6 +28,7 @@ import {
   within,
 } from 'spec/helpers/testing-library';
 import fetchMock from 'fetch-mock';
+import rison from 'rison';
 import * as ColorSchemeSelect from 'src/dashboard/components/ColorSchemeSelect';
 import * as SupersetCore from '@superset-ui/core';
 import { isFeatureEnabled, FeatureFlag } from '@superset-ui/core';
@@ -164,7 +165,13 @@ const metadataWith = (key?: unknown) => ({
 const limitsResponse = ({
   global = limits({ max_span: weeks(12) }),
   dashboard = limits(),
-  needsReview = [] as { rule: string; reason: string }[],
+  needsReview = [] as {
+    rule: string;
+    reason: string;
+    global_applies?: boolean;
+    global_label?: string;
+    level_label?: string;
+  }[],
   eligible = GRAINS,
   datasets = [] as { id: number; name: string; policy: LimitsPolicy }[],
 } = {}) => ({
@@ -204,6 +211,33 @@ function deferred() {
 }
 
 type Answer = Parameters<typeof fetchMock.get>[1];
+
+const LONGER_THAN_ADMIN = "Can't be longer than the admin limit (12 weeks)";
+
+/** The policy a save check request proposes. */
+const proposedPolicy = (url: string) =>
+  rison.decode<{ policy: LimitsPolicy | null }>(
+    new URL(url).searchParams.get('q') ?? '()',
+  ).policy;
+
+/**
+ * The save check as the server answers it under a global 12 weeks span: a
+ * longer weekly span gets its field error and nothing else, any other policy
+ * gets `otherwise`.
+ */
+const overTwelveWeeks =
+  (otherwise: Answer = NO_REFUSALS) =>
+  ({ url }: { url: string }) => {
+    const span = proposedPolicy(url)?.max_span;
+    return span?.time_grain === 'P1W' && span.quantity > 12
+      ? {
+          result: {
+            ...NO_REFUSALS.result,
+            field_errors: { 'max_span.quantity': LONGER_THAN_ADMIN },
+          },
+        }
+      : otherwise;
+  };
 
 function routes({
   metadata = metadataWith(),
@@ -839,6 +873,7 @@ test('invalid section disables Save with a tooltip', async () => {
   limitsOn();
   routes({
     get: limitsResponse({ dashboard: limits({ max_span: weeks(12) }) }),
+    check: overTwelveWeeks(),
   });
   renderList();
   await openLimits();
@@ -905,7 +940,15 @@ test("stale value doesn't block other edits", async () => {
     get: limitsResponse({
       global: limits({ max_span: { quantity: 30, time_grain: 'P1D' } }),
       dashboard: stale,
-      needsReview: [{ rule: 'max_span', reason: 'LOOSER_THAN_GLOBAL' }],
+      needsReview: [
+        {
+          rule: 'max_span',
+          reason: 'LOOSER_THAN_GLOBAL',
+          global_applies: true,
+          global_label: '30 days',
+          level_label: '2 months',
+        },
+      ],
     }),
   });
   const props = renderList();
@@ -1647,7 +1690,7 @@ test('section header: warning icon with the save check warning, error icon with 
       global: limits({ max_span: weeks(12) }),
       dashboard: limits({ max_span: weeks(6) }),
     }),
-    check: REFUSED,
+    check: overTwelveWeeks(REFUSED),
   });
   renderListWithRouter();
   const region = await openLimits();

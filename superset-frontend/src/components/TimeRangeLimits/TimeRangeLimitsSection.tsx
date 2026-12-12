@@ -39,27 +39,23 @@ import {
   allowedUnits,
   completeRule,
   DATASET_SAVE_CHECK_MAX_CHARTS,
-  DatasetLimits,
-  describeLimit,
-  describeRuleValue,
+  DatasetRules,
   DraftPolicy,
   EditorLevel,
-  effectiveConstraints,
-  effectiveRuleLabel,
   FieldErrors,
+  hasLimits,
   NeedsReview,
-  neverLonger,
   Policy,
   RULE_NAMES,
   ruleDescriptions,
   RuleField,
+  RuleLabels,
   ruleLabels,
   RuleName,
   ruleShapeErrors,
   SaveCheckChart,
   SaveCheckItem,
   SaveCheckResult,
-  stricterThan,
   TimeGrain,
 } from 'src/utils/timeRangeLimits';
 import {
@@ -124,12 +120,15 @@ function QuantityInput({
 export interface TimeRangeLimitsSectionProps {
   level: EditorLevel;
   global: Policy | null;
+  /** Each global rule in the editor's words, `null` when unset. */
+  globalLabels?: Record<RuleName, string | null>;
+  /** What the global and the stored policy enforce together, per rule. */
+  effectiveLabels?: RuleLabels;
   value: DraftPolicy;
   stored: Policy;
   needsReview: NeedsReview[];
   eligibleTimeGrains: TimeGrain[];
   timeGrainLabels?: Record<string, string>;
-  datasets?: DatasetLimits[];
   errors: FieldErrors;
   state: TimeRangeLimitsState;
   pending?: boolean;
@@ -178,43 +177,24 @@ const levelCopy = (level: EditorLevel) =>
 const errorId = (rule: RuleName, field: RuleField) =>
   `time-range-limits-${rule}-${field}-error`;
 
-function stricterDatasets(
-  datasets: DatasetLimits[],
-  global: Policy | null,
-  value: Policy,
-): string[] {
+/** The dashboard's datasets with rules stricter than, or alongside, its own. */
+function stricterDatasets(datasets: DatasetRules[]): string[] {
   const labels = ruleLabels();
-  return datasets.flatMap(({ name, policy }) => {
-    const parts = RULE_NAMES.flatMap(rule => {
-      const limit = policy?.[rule];
-      if (!limit) {
-        return [];
-      }
-      const constraints = effectiveConstraints(
-        global?.[rule] ?? null,
-        value[rule],
-      );
-      const args = {
-        rule: labels[rule],
-        limit: describeRuleValue(rule, limit),
-      };
-      if (constraints.every(item => stricterThan(limit, item) === true)) {
-        return [t('%(rule)s %(limit)s', args)];
-      }
-      if (constraints.some(item => neverLonger(item, limit))) {
-        return [];
-      }
-      return [t('%(rule)s %(limit)s (both limits apply)', args)];
-    });
-    return parts.length
-      ? [
-          t('%(dataset)s: %(rules)s', {
-            dataset: name,
-            rules: parts.join(' · '),
-          }),
-        ]
-      : [];
-  });
+  return datasets.map(({ name, rules }) =>
+    t('%(dataset)s: %(rules)s', {
+      dataset: name,
+      rules: rules
+        .map(({ rule, label, both_apply: bothApply }) =>
+          bothApply
+            ? t('%(rule)s %(limit)s (both limits apply)', {
+                rule: labels[rule],
+                limit: label,
+              })
+            : t('%(rule)s %(limit)s', { rule: labels[rule], limit: label }),
+        )
+        .join(' · '),
+    }),
+  );
 }
 
 const MAX_LINES = 10;
@@ -283,31 +263,24 @@ const spanOnly = (chart: SaveCheckChart) =>
 
 function SaveCheckWarning({
   level,
-  global,
   result,
-  checkedPolicy,
   dashboardPageId,
 }: {
   level: EditorLevel;
-  global: Policy | null;
   result: SaveCheckResult;
-  checkedPolicy: Policy | null;
   dashboardPageId?: string;
 }) {
   const { charts, filters, unchecked } = result;
   const pageId = level === 'dashboard' ? (dashboardPageId ?? '') : '';
   const count = charts.length + filters.length + unchecked.length;
-  const span = effectiveConstraints(
-    global?.max_span ?? null,
-    checkedPolicy?.max_span ?? null,
-  );
+  const spanLabel = result.span_label ?? null;
   const singleSpanSummary =
     level === 'dashboard' &&
     count <= MAX_LINES &&
     !filters.length &&
     !unchecked.length &&
     charts.every(spanOnly) &&
-    span.length === 1;
+    spanLabel !== null;
 
   let message: string;
   if (singleSpanSummary) {
@@ -324,7 +297,7 @@ function SaveCheckWarning({
             }),
           ),
         ),
-        limit: describeLimit(span[0]),
+        limit: spanLabel,
       },
     );
   } else if (level === 'dashboard' && filters.length) {
@@ -445,12 +418,13 @@ function SaveCheckWarning({
 export default function TimeRangeLimitsSection({
   level,
   global,
+  globalLabels,
+  effectiveLabels,
   value,
   stored,
   needsReview,
   eligibleTimeGrains,
   timeGrainLabels,
-  datasets,
   errors,
   state,
   pending = false,
@@ -484,6 +458,19 @@ export default function TimeRangeLimitsSection({
     max_look_back: previewRule('max_look_back'),
     max_look_forward: previewRule('max_look_forward'),
   };
+  // What both levels enforce, as the server words it: the latest save check,
+  // else nothing at all when no level sets a rule, else the stored policy's.
+  const checkedLabels = noTimeColumn
+    ? undefined
+    : saveCheck?.result?.effective_labels;
+  const anyRule =
+    noTimeColumn ||
+    hasLimits([
+      { source: 'global', policy: global },
+      { source: level, policy: edited },
+    ]);
+  const shownEffective =
+    checkedLabels ?? (anyRule ? effectiveLabels : undefined);
 
   useEffect(() => {
     if (fromRetry.current && attempt) {
@@ -560,8 +547,7 @@ export default function TimeRangeLimitsSection({
         if (state === 'loading') {
           return null;
         }
-        const limit = global?.[rule];
-        return limit ? describeRuleValue(rule, limit) : t('No limit');
+        return globalLabels?.[rule] ?? t('No limit');
       },
       width: 80,
     },
@@ -624,33 +610,28 @@ export default function TimeRangeLimitsSection({
       dataIndex: 'rule',
       key: 'effective',
       render: (rule: RuleName) =>
-        state === 'loading'
-          ? null
-          : effectiveRuleLabel(rule, global?.[rule] ?? null, edited[rule]),
+        state === 'loading' ? null : (shownEffective?.[rule] ?? t('No limit')),
       width: 110,
       onCell: wrapCell,
     },
   ];
 
   const staleNotes = RULE_NAMES.flatMap(rule => {
-    const globalRule = global?.[rule];
-    const storedRule = stored[rule];
+    const review = needsReview.find(item => item.rule === rule);
     if (
-      !globalRule ||
-      !storedRule ||
-      ruleChanged(shown[rule], storedRule) ||
-      !needsReview.some(item => item.rule === rule)
+      !global?.[rule] ||
+      !stored[rule] ||
+      ruleChanged(shown[rule], stored[rule]) ||
+      !review?.global_label ||
+      !review.level_label
     ) {
       return [];
     }
-    const args = {
-      global: describeLimit(globalRule),
-      level: describeLimit(storedRule),
-    };
+    const args = { global: review.global_label, level: review.level_label };
     return [
       {
         rule,
-        text: neverLonger(globalRule, storedRule)
+        text: review.global_applies
           ? t(
               "Your admin's limit (%(global)s) is stricter than %(level)s, so %(global)s applies.",
               args,
@@ -661,8 +642,8 @@ export default function TimeRangeLimitsSection({
   });
 
   const datasetLines =
-    state === 'ready' && datasets
-      ? stricterDatasets(datasets, global, edited)
+    state === 'ready' && level === 'dashboard' && saveCheck?.result
+      ? stricterDatasets(saveCheck.result.dataset_rules ?? [])
       : [];
 
   const showRows = state !== 'failed' && !removing;
@@ -761,9 +742,7 @@ export default function TimeRangeLimitsSection({
               {checkResult && warned && (
                 <SaveCheckWarning
                   level={level}
-                  global={global}
                   result={checkResult}
-                  checkedPolicy={check.checkedPolicy}
                   dashboardPageId={dashboardPageId}
                 />
               )}

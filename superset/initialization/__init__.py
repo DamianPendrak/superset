@@ -240,6 +240,7 @@ class SupersetAppInitializer:  # pylint: disable=too-many-public-methods
         from superset.time_range_limits.api import (
             ChartRangesRestApi,
             EditorNoticeRestApi,
+            TimeRangeCheckRestApi,
             TimeRangeLimitsRestApi,
         )
         from superset.time_range_limits.policy import FEATURE_FLAG
@@ -304,6 +305,7 @@ class SupersetAppInitializer:  # pylint: disable=too-many-public-methods
         appbuilder.add_api(AvailableDomainsRestApi)
         appbuilder.add_api(TimeRangeLimitsRestApi)
         appbuilder.add_api(ChartRangesRestApi)
+        appbuilder.add_api(TimeRangeCheckRestApi)
         appbuilder.add_api(EditorNoticeRestApi)
         appbuilder.add_api(CacheRestApi)
         appbuilder.add_api(ChartRestApi)

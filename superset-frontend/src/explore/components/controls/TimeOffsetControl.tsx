@@ -40,7 +40,7 @@ import {
   INVALID_DATE,
 } from '@superset-ui/chart-controls';
 import { Dayjs } from 'dayjs';
-import { disabledDayReason, EffectiveLimits } from 'src/utils/timeRangeLimits';
+import { DayLimits, disabledDayReason } from 'src/utils/timeRangeLimits';
 import { disabledDayCells } from './DateFilterControl/components/limitFields';
 
 export interface TimeOffsetControlsProps {
@@ -50,7 +50,7 @@ export interface TimeOffsetControlsProps {
   hovered?: boolean;
   value?: Dayjs;
   onChange: (datetime: string) => void;
-  dayLimits?: EffectiveLimits;
+  dayLimits?: DayLimits;
 }
 const DAYJS_FORMAT = 'YYYY-MM-DD';
 

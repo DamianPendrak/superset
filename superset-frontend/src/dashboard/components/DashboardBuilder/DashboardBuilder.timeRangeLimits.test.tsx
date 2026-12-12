@@ -21,7 +21,7 @@
 // before anything transitively requires (and thus mocks) 'antd'.
 import { mockAntdWithDesktopBreakpoint } from 'spec/helpers/mobileTestUtils';
 import fetchMock from 'fetch-mock';
-import rison from 'rison';
+import type { Level, Policy } from '@superset-ui/core';
 import {
   act,
   render,
@@ -44,6 +44,19 @@ import { dashboardLayout as undoableDashboardLayout } from 'spec/fixtures/mockDa
 import { storeWithState } from 'spec/fixtures/mockStore';
 import mockState from 'spec/fixtures/mockState';
 import chartQueries, { sliceId } from 'spec/fixtures/mockChartQueries';
+import {
+  CHECK_URL,
+  checkedTimeRanges,
+  lookBackFailure,
+  lookForwardFailure,
+  mockTimeRangeCheck,
+  type RangeAnswer,
+  serverLimit,
+  serverLimits,
+  spanFailure,
+  unboundedFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
+import type { ServerFailure, ServerLimit } from 'src/utils/timeRangeLimits';
 import * as useNativeFiltersModule from './state';
 import {
   LIMITS_ALERT_TEXT_ID,
@@ -199,22 +212,135 @@ const SPAN_90_DAYS = {
   ...NO_RULES,
   max_span: { quantity: 90, time_grain: 'P1D' },
 };
-const ALERT_SERVER: Record<string, [string, string]> = {
-  'today : now': ['2026-10-30T00:00:00', '2026-10-30T12:00:00'],
-  'Last year': ['2025-10-30T00:00:00', '2026-10-30T00:00:00'],
-  'Last week': ['2026-10-23T00:00:00', '2026-10-30T00:00:00'],
-  'DATEADD(DATETIME("today"), -90, day) : today': [
-    '2026-08-01T00:00:00',
-    '2026-10-30T00:00:00',
-  ],
-  'Next week': ['2026-10-30T00:00:00', '2026-11-06T00:00:00'],
+/*
+ * The ranges these tests use as the server resolves them on 2026-10-30, with
+ * how far their start lies before today, their end after today, and their
+ * length, in days: the facts the server judges them on.
+ */
+const ALERT_SERVER: Record<
+  string,
+  { since: string; until: string; back: number; forward: number; days: number }
+> = {
+  'today : now': {
+    since: '2026-10-30T00:00:00',
+    until: '2026-10-30T12:00:00',
+    back: 0,
+    forward: 0,
+    days: 0,
+  },
+  'Last year': {
+    since: '2025-10-30T00:00:00',
+    until: '2026-10-30T00:00:00',
+    back: 365,
+    forward: 0,
+    days: 365,
+  },
+  'Last week': {
+    since: '2026-10-23T00:00:00',
+    until: '2026-10-30T00:00:00',
+    back: 7,
+    forward: 0,
+    days: 7,
+  },
+  'DATEADD(DATETIME("today"), -90, day) : today': {
+    since: '2026-08-01T00:00:00',
+    until: '2026-10-30T00:00:00',
+    back: 90,
+    forward: 0,
+    days: 90,
+  },
+  'Next week': {
+    since: '2026-10-30T00:00:00',
+    until: '2026-11-06T00:00:00',
+    back: 0,
+    forward: 7,
+    days: 7,
+  },
 };
+const CHECK_ROUTE = 'time-range-check';
+
+/** The dashboard level's rule as the server describes it. */
+const dashboardLimit = (rule: Policy['max_span']): ServerLimit | null =>
+  rule
+    ? serverLimit(
+        rule.quantity,
+        rule.time_grain,
+        `${rule.quantity} ${rule.time_grain.startsWith('PT') ? 'hours' : 'days'}`,
+        'dashboard',
+      )
+    : null;
+
+const dashboardPolicy = (levels: Level[]): Policy =>
+  levels.find(level => level.source === 'dashboard')?.policy ?? NO_RULES;
+
+/** What the server answers for a filter's value under the dashboard's rules. */
+function alertAnswer(timeRange: string, levels: Level[]): RangeAnswer {
+  const policy = dashboardPolicy(levels);
+  const span = dashboardLimit(policy.max_span);
+  const lookBack = dashboardLimit(policy.max_look_back);
+  const lookForward = dashboardLimit(policy.max_look_forward);
+  const range = ALERT_SERVER[timeRange];
+  if (!range) {
+    return {
+      since: null,
+      until: null,
+      failures: span || lookBack || lookForward ? [unboundedFailure()] : [],
+    };
+  }
+  // A sub-day rule of 0 allows nothing before the moment of the call.
+  const tooEarly = (limit: ServerLimit) =>
+    range.back > limit.quantity || (limit.sub_day && range.back > 0);
+  const failures: ServerFailure[] = [];
+  if (span && range.days > span.quantity) {
+    failures.push(spanFailure(span, `${range.days} days`));
+  }
+  if (lookBack && tooEarly(lookBack)) {
+    failures.push(lookBackFailure(lookBack, 'the allowed start'));
+  }
+  if (lookForward && range.forward > lookForward.quantity) {
+    failures.push(lookForwardFailure(lookForward, 'the allowed end'));
+  }
+  return { since: range.since, until: range.until, failures };
+}
+
+/** The limits the server resolves for the dashboard's rules. */
+function alertLimits(levels: Level[]) {
+  const span = dashboardLimit(dashboardPolicy(levels).max_span);
+  return serverLimits({
+    maxSpan: span ? [span] : [],
+    span: span && {
+      limit: span,
+      start:
+        span.quantity === 90 ? '2026-08-01T00:00:00' : '2025-09-25T00:00:00',
+    },
+  });
+}
+
+const mockAlertCheck = (
+  delayFor?: (timeRanges: string[]) => number | Promise<unknown>,
+) =>
+  mockTimeRangeCheck(alertAnswer, {
+    limitsFor: alertLimits,
+    now: '2026-10-30T12:00:00',
+    today: '2026-10-30T00:00:00',
+    delayFor,
+  });
 const SPAN_FAILURE = {
   reason: 'MAX_SPAN_EXCEEDED',
   rule: 'max_span',
   field: 'range',
-  limit: { source: 'dashboard', quantity: 90, time_grain: 'P1D' },
+  limit: {
+    source: 'dashboard',
+    quantity: 90,
+    time_grain: 'P1D',
+    count: 1,
+    unit: 'day',
+    subDay: false,
+    label: '90 days',
+  },
   message: "Range can't be longer than 90 days. This one is 365 days.",
+  plainMessage: "Range can't be longer than 90 days. This one is 365 days.",
+  length: '365 days',
   range: {
     since: '2025-10-30T00:00:00',
     until: '2026-10-30T00:00:00',
@@ -341,27 +467,13 @@ function prepareLimits() {
   });
   (setDirectPathToChild as jest.Mock).mockClear();
   window.featureFlags = { TIME_RANGE_LIMITS: true };
-  fetchMock.get(
-    'glob:*/api/v1/time_range/*',
-    ({ url }: { url: string }) => {
-      const request = rison.decode(new URL(url).searchParams.get('q')!) as {
-        timeRange: string;
-      }[];
-      return {
-        result: request.map(({ timeRange }) => {
-          const [since, until] = ALERT_SERVER[timeRange] ?? ['', ''];
-          return { since, until, timeRange, shift: null };
-        }),
-      };
-    },
-    { name: 'alert-time-range' },
-  );
+  mockAlertCheck();
   fetchMock.clearHistory();
 }
 
 afterEach(() => {
   window.featureFlags = {};
-  fetchMock.removeRoute('alert-time-range');
+  fetchMock.removeRoute(CHECK_ROUTE);
   fetchMock.removeRoute('alert-limits');
   limitSpies.splice(0).forEach(spy => spy.mockRestore());
 });
@@ -484,6 +596,7 @@ test('a dataset level that could not be read: Retry loads the limits again, then
                 source: [{ kind: 'granularity', query_index: 0, index: null }],
               },
             ],
+            judgement: { status: 'valid', failures: [], earliest_start: null },
           }),
         ),
       },
@@ -882,28 +995,8 @@ test('bar open: focus waits until the bar lists the invalid filter', async () =>
 
 test('a chart held before the filter check answers: the filter case wins and focus goes to the filter once', async () => {
   prepareLimits();
-  fetchMock.removeRoute('alert-time-range');
-  fetchMock.get(
-    'glob:*/api/v1/time_range/*',
-    ({ url }: { url: string }) => {
-      const request = rison.decode(new URL(url).searchParams.get('q')!) as {
-        timeRange: string;
-      }[];
-      return new Promise(resolve =>
-        setTimeout(
-          () =>
-            resolve({
-              result: request.map(({ timeRange }) => {
-                const [since, until] = ALERT_SERVER[timeRange] ?? ['', ''];
-                return { since, until, timeRange, shift: null };
-              }),
-            }),
-          300,
-        ),
-      );
-    },
-    { name: 'alert-time-range' },
-  );
+  fetchMock.removeRoute(CHECK_ROUTE);
+  mockAlertCheck(() => 300);
   const title = addFilterTitle();
   try {
     renderLimitsDashboard(
@@ -959,7 +1052,7 @@ test('a chart judged after load shows the alert without moving focus', async () 
     limitsDashboardState({ value: 'Last week' }),
   );
   await waitFor(() =>
-    expect(fetchMock.callHistory.calls('alert-time-range')).toHaveLength(1),
+    expect(fetchMock.callHistory.calls(CHECK_ROUTE)).toHaveLength(1),
   );
   await new Promise(resolve => setTimeout(resolve, 100));
   const input = document.createElement('input');
@@ -1070,7 +1163,7 @@ test('flag off: no alert, no busy state, no time range check', async () => {
   expect(screen.getByTestId('dashboard-content-wrapper')).not.toHaveAttribute(
     'aria-busy',
   );
-  expect(fetchMock.callHistory.calls('alert-time-range')).toHaveLength(0);
+  expect(fetchMock.callHistory.calls(CHECK_ROUTE)).toHaveLength(0);
 });
 
 const USE_LAST_VALUE = 'DATEADD(DATETIME("today"), -90, day) : today';
@@ -1104,9 +1197,7 @@ const pause = (ms = 200) =>
 // The load's first judgement (no problem) has settled.
 async function loadSettled() {
   await waitFor(() =>
-    expect(
-      fetchMock.callHistory.calls('alert-time-range').length,
-    ).toBeGreaterThan(0),
+    expect(fetchMock.callHistory.calls(CHECK_ROUTE).length).toBeGreaterThan(0),
   );
   await pause();
 }
@@ -1312,9 +1403,9 @@ test('limits tightened after an Apply without a server rejection do not move foc
       });
     });
     await waitFor(() =>
-      expect(
-        fetchMock.callHistory.calls('alert-time-range').length,
-      ).toBeGreaterThan(1),
+      expect(fetchMock.callHistory.calls(CHECK_ROUTE).length).toBeGreaterThan(
+        1,
+      ),
     );
     await pause();
 
@@ -1410,25 +1501,8 @@ test("a rejection while the filter's check is pending moves focus only once the 
   const held = new Promise<void>(done => {
     release = done;
   });
-  fetchMock.removeRoute('alert-time-range');
-  fetchMock.get(
-    'glob:*/api/v1/time_range/*',
-    async ({ url }: { url: string }) => {
-      const request = rison.decode(new URL(url).searchParams.get('q')!) as {
-        timeRange: string;
-      }[];
-      if (request.some(({ timeRange }) => timeRange === 'Last year')) {
-        await held;
-      }
-      return {
-        result: request.map(({ timeRange }) => {
-          const [since, until] = ALERT_SERVER[timeRange] ?? ['', ''];
-          return { since, until, timeRange, shift: null };
-        }),
-      };
-    },
-    { name: 'alert-time-range' },
-  );
+  fetchMock.removeRoute(CHECK_ROUTE);
+  mockAlertCheck(timeRanges => (timeRanges.includes('Last year') ? held : 0));
   const title = addFilterTitle();
   try {
     const store = renderLimitsDashboard(
@@ -1602,11 +1676,7 @@ test('a value emptied after load (a dashboard settings save) gets no link senten
   });
   await waitFor(() =>
     expect(
-      fetchMock.callHistory
-        .calls('alert-time-range')
-        .some(({ url }) =>
-          new URL(url).searchParams.get('q')!.includes('No filter'),
-        ),
+      checkedTimeRanges().some(timeRanges => timeRanges.includes('No filter')),
     ).toBe(true),
   );
   await pause();
@@ -1641,10 +1711,8 @@ test('a value emptied after load (a dashboard settings save) gets no link senten
 
 test("a failed range lookup for the filter's value raises no dashboard alert while the charts run", async () => {
   prepareLimits();
-  fetchMock.removeRoute('alert-time-range');
-  fetchMock.get('glob:*/api/v1/time_range/*', 503, {
-    name: 'alert-time-range',
-  });
+  fetchMock.removeRoute(CHECK_ROUTE);
+  fetchMock.post(CHECK_URL, 503, { name: CHECK_ROUTE });
   renderLimitsDashboard(
     limitsDashboardState({
       value: 'Last week',

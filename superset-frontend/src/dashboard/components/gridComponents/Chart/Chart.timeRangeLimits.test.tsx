@@ -43,6 +43,12 @@ import { HYDRATE_DASHBOARD } from 'src/dashboard/actions/hydrate';
 import { clearDataMaskState, updateDataMask } from 'src/dataMask/actions';
 import type { RootState } from 'src/dashboard/types';
 import TimeRangeLimitsAlert from 'src/dashboard/components/DashboardBuilder/TimeRangeLimitsAlert';
+import type { ChartRange, ServerFailure } from 'src/utils/timeRangeLimits';
+import {
+  serverLimit,
+  spanFailure,
+  unboundedFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
 import Chart from './Chart';
 
 jest.mock('src/explore/exploreUtils', () => {
@@ -176,7 +182,7 @@ const LIMITS_PAYLOAD = {
   needs_review: [],
   eligible_time_grains: [],
 };
-const LAST_YEAR = {
+const LAST_YEAR: ChartRange = {
   since: '2025-10-30T00:00:00',
   until: '2026-10-30T00:00:00',
   time_offset: null,
@@ -184,6 +190,53 @@ const LAST_YEAR = {
 };
 const LAST_WEEK = { ...LAST_YEAR, since: '2026-10-23T00:00:00' };
 
+/** The open range the server judges first for an empty Time Range filter. */
+const OPEN_FILTER_RANGE: ChartRange = {
+  since: null,
+  until: null,
+  time_offset: null,
+  source: [{ kind: 'time_range', query_index: 0, index: null }],
+};
+
+/**
+ * The server's judgement of these fixtures with the dashboard's 90-day span:
+ * a range open at both ends is unbounded, the year-long one too long.
+ */
+function serverJudgement(chartRanges: ChartRange[], openTimeFilter: boolean) {
+  const judged = openTimeFilter
+    ? [OPEN_FILTER_RANGE, ...chartRanges]
+    : chartRanges;
+  const failures = judged.flatMap(
+    (range): (ServerFailure & { range: ChartRange })[] => {
+      if (range.since === null && range.until === null) {
+        return [{ ...unboundedFailure(), range }];
+      }
+      if (range.since === LAST_YEAR.since) {
+        return [
+          {
+            ...spanFailure(
+              serverLimit(90, 'P1D', '90 days', 'dashboard'),
+              '365 days',
+            ),
+            range,
+          },
+        ];
+      }
+      return [];
+    },
+  );
+  const [first] = failures;
+  let status = 'valid';
+  if (first) {
+    status = first.reason === 'UNBOUNDED_RANGE' ? 'unbounded' : 'invalid';
+  }
+  return { status, failures, earliest_start: null };
+}
+
+/**
+ * Answer every chart with `answer`, plus the server's judgement of its
+ * ranges unless `answer` states one.
+ */
 const answerWith =
   (answer: Record<string, unknown>) =>
   ({ options }: { options: { body?: unknown } }) => ({
@@ -192,10 +245,16 @@ const answerWith =
       today: '2026-10-30T00:00:00',
       timezone: 'UTC',
       charts: JSON.parse(String(options.body)).charts.map(
-        (entry: { key: string }) => ({
+        (entry: { key: string; open_time_filter?: boolean }) => ({
           key: entry.key,
           dataset_id: null,
           dashboard_id: 111,
+          ...(answer.status === 'ok' && {
+            judgement: serverJudgement(
+              (answer.ranges as ChartRange[] | undefined) ?? [],
+              entry.open_time_filter === true,
+            ),
+          }),
           ...answer,
         }),
       ),
@@ -432,6 +491,10 @@ test.each(['No filter', undefined])(
       await findByText('Waiting for a valid time range'),
     ).toBeInTheDocument();
     expect(mockCapturedTriggerQueries).not.toContain(true);
+    expect(
+      JSON.parse(String(rangeCalls()[0].options.body)).charts[0]
+        .open_time_filter,
+    ).toBe(true);
 
     act(() => {
       store.dispatch(

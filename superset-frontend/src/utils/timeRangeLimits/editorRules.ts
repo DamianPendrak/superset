@@ -18,18 +18,12 @@
  */
 import { t } from '@apache-superset/core/translation';
 import type { Policy, Rule, Source } from '@superset-ui/core';
-import {
-  type DatasetLimits,
-  describeLimit,
-  type GrainUnit,
-  grainLength,
-  type Limit,
-} from './rules';
+import type { DatasetLimits } from './rules';
 
 /*
- * The write-side rule of the server (`_never_longer`, `_looser_than`,
- * `effective_rule`, `check_stricter_than_global`), used by the editors of the
- * dashboard and dataset limits.
+ * What the dashboard and dataset limits editors read from the server. The
+ * comparisons with the global policy (field errors, what both enforce) come
+ * from the server's save check; the browser only checks a draft's shape.
  */
 
 export type RuleValue = NonNullable<Rule>;
@@ -42,7 +36,17 @@ export type TimeGrain = { value: string; label: string };
 
 export type EditorLevel = 'dashboard' | 'dataset';
 
-export type NeedsReview = { rule: RuleName; reason: string };
+export type RuleLabels = Record<RuleName, string>;
+
+/** A stored rule the global one overrides, with both in words. */
+export type NeedsReview = {
+  rule: RuleName;
+  reason: string;
+  /** The global rule always wins, so only it applies. */
+  global_applies?: boolean;
+  global_label?: string;
+  level_label?: string;
+};
 
 /** What every `…/time_range_limits/` GET of an editor returns. */
 export type LimitsPayloadBase = {
@@ -50,10 +54,17 @@ export type LimitsPayloadBase = {
   needs_review: NeedsReview[];
   eligible_time_grains: TimeGrain[];
   time_grain_labels?: Record<string, string>;
+  /** What the global and the stored policy enforce together, per rule. */
+  effective_labels?: RuleLabels;
+  /** Each global rule in the editor's words, `null` when unset. */
+  global_labels?: Record<RuleName, string | null>;
 };
 
-/** The current user's editor notice about the global limits. */
-export type EditorNotice = { kind: 'turned_on' | 'tightened' };
+/** The current user's editor notice about the global limits, in words. */
+export type EditorNotice = {
+  kind: 'turned_on' | 'tightened';
+  limits?: string;
+};
 
 /** `GET /api/v1/dashboard/{id}/time_range_limits/` */
 export type DashboardLimitsPayload = LimitsPayloadBase & {
@@ -93,6 +104,12 @@ export type SaveCheckFilter = {
   message: string | null;
 };
 
+/** A dashboard dataset's rules stricter than, or alongside, the edited policy. */
+export type DatasetRules = {
+  name: string;
+  rules: { rule: RuleName; label: string; both_apply: boolean }[];
+};
+
 /** `GET /api/v1/{dashboard|dataset}/{id}/time_range_limits/charts/` */
 export type SaveCheckResult = {
   charts: SaveCheckChart[];
@@ -101,6 +118,14 @@ export type SaveCheckResult = {
   unchecked: SaveCheckItem[];
   /** Dataset check only: the dataset has more charts than the ones checked. */
   truncated?: boolean;
+  /** The proposed policy's errors, by `<rule>.<field>`; nothing else is listed while there are any. */
+  field_errors?: Record<string, string>;
+  /** What the global and the proposed policy enforce together, per rule. */
+  effective_labels?: RuleLabels;
+  /** The one span they enforce together, `null` when none or both apply. */
+  span_label?: string | null;
+  /** Dashboard check only. */
+  dataset_rules?: DatasetRules[];
 };
 
 /** A rule as an editor holds it: either part can still be blank. */
@@ -111,80 +136,10 @@ export type DraftPolicy = Record<RuleName, DraftRule>;
 export type FieldErrors = Record<string, string>;
 
 const MAX_QUANTITY = 9999;
-const SECONDS: Partial<Record<GrainUnit, number>> = {
-  second: 1,
-  minute: 60,
-  hour: 3600,
-};
-const DAYS: Partial<Record<GrainUnit, number>> = { day: 1, week: 7 };
-const SECONDS_PER_DAY = 86400;
-const MONTHS: Partial<Record<GrainUnit, number>> = { month: 1, year: 12 };
-// Shortest and longest number of days in 0..11 consecutive months, over any
-// start date; a run of years counts 365 days each for the shortest and 366 for
-// the longest.
-const MIN_R = [0, 28, 59, 89, 120, 150, 181, 212, 242, 273, 303, 334];
-const MAX_R = [0, 31, 62, 92, 123, 153, 184, 215, 245, 276, 306, 337];
+// A time grain shorter than a day, legacy half hour included.
+const SUB_DAY_GRAIN = /^PT(?:[1-9][0-9]*[HMS]|0\.5H)$/;
 
-const minDays = (months: number) =>
-  365 * Math.floor(months / 12) + MIN_R[months % 12];
-
-const maxDays = (months: number) =>
-  366 * Math.floor(months / 12) + MAX_R[months % 12];
-
-type Measure = { kind: 'seconds' | 'days' | 'months'; amount: number };
-
-function measure(rule: RuleValue): Measure | null {
-  const length = grainLength(rule.time_grain);
-  if (!length) {
-    return null;
-  }
-  const amount = length.count * rule.quantity;
-  const { unit } = length;
-  if (SECONDS[unit] !== undefined) {
-    return { kind: 'seconds', amount: amount * SECONDS[unit]! };
-  }
-  if (DAYS[unit] !== undefined) {
-    return { kind: 'days', amount: amount * DAYS[unit]! };
-  }
-  return { kind: 'months', amount: amount * MONTHS[unit]! };
-}
-
-export const isSubDay = (timeGrain: string) => {
-  const length = grainLength(timeGrain);
-  return length !== null && SECONDS[length.unit] !== undefined;
-};
-
-/**
- * Whether `value` is never longer than `limit`, whatever the calendar, as the
- * server's `never_longer`: a sub-day value under a day-or-longer limit
- * compares against the limit's shortest length in days, and a day-or-longer
- * value under a sub-day limit never compares.
- */
-export function neverLonger(value: RuleValue, limit: RuleValue): boolean {
-  const valueMeasure = measure(value);
-  const limitMeasure = measure(limit);
-  if (!valueMeasure || !limitMeasure) {
-    return false;
-  }
-  if (valueMeasure.kind === limitMeasure.kind) {
-    return valueMeasure.amount <= limitMeasure.amount;
-  }
-  if (limitMeasure.kind === 'seconds') {
-    return false;
-  }
-  const shortest =
-    limitMeasure.kind === 'months'
-      ? minDays(limitMeasure.amount)
-      : limitMeasure.amount;
-  if (valueMeasure.kind === 'seconds') {
-    return valueMeasure.amount <= shortest * SECONDS_PER_DAY;
-  }
-  const longest =
-    valueMeasure.kind === 'months'
-      ? maxDays(valueMeasure.amount)
-      : valueMeasure.amount;
-  return longest <= shortest;
-}
+export const isSubDay = (timeGrain: string) => SUB_DAY_GRAIN.test(timeGrain);
 
 /**
  * The units a rule may use: only sub-day ones when the global level sets the
@@ -223,123 +178,6 @@ export const ruleDescriptions = (): Record<RuleName, string> => ({
   max_look_forward: t('Latest end from now.'),
 });
 
-/**
- * A rule value in words: "1 year", "2 years ago",
- * "1 week from now", or "Today" / "Now" for a zero look-back or look-forward.
- * `duration` is the length text, e.g. the server's display label.
- */
-export function describeRuleValue(
-  rule: RuleName,
-  limit: RuleValue,
-  duration: string = describeLimit(limit),
-): string {
-  if (rule === 'max_span') {
-    return duration;
-  }
-  if (limit.quantity === 0) {
-    return isSubDay(limit.time_grain) ? t('Now') : t('Today');
-  }
-  return rule === 'max_look_back'
-    ? t('%(duration)s ago', { duration })
-    : t('%(duration)s from now', { duration });
-}
-
-const looserMessage = (rule: RuleName, limit: string) => {
-  if (rule === 'max_span') {
-    return t("Can't be longer than the admin limit (%(limit)s)", { limit });
-  }
-  if (rule === 'max_look_back') {
-    return t("Can't be earlier than the admin limit (%(limit)s)", { limit });
-  }
-  return t("Can't be later than the admin limit (%(limit)s)", { limit });
-};
-
-/**
- * The server's `_looser_than`: the error of a value that can be longer than
- * the global one, in the editor's words (the server's 422 text differs).
- */
-export function looserThanGlobal(
-  rule: RuleName,
-  value: RuleValue,
-  globalRule: Rule,
-): { field: RuleField; message: string } | null {
-  if (!globalRule || neverLonger(value, globalRule)) {
-    return null;
-  }
-  return {
-    field:
-      isSubDay(globalRule.time_grain) && !isSubDay(value.time_grain)
-        ? 'time_grain'
-        : 'quantity',
-    message: looserMessage(rule, describeRuleValue(rule, globalRule)),
-  };
-}
-
-/**
- * What a global and a level rule enforce together, as the server's
- * `effective_rule`: only one when it is never longer than the other (a tie
- * keeps the global one), else both.
- */
-export function effectiveConstraints(
-  globalRule: Rule,
-  levelRule: Rule,
-  source: Source = 'dashboard',
-): Limit[] {
-  const constraints: Limit[] = [];
-  if (globalRule) {
-    constraints.push({ source: 'global', ...globalRule });
-  }
-  if (levelRule) {
-    constraints.push({ source, ...levelRule });
-  }
-  if (globalRule && levelRule) {
-    if (neverLonger(globalRule, levelRule)) {
-      return constraints.slice(0, 1);
-    }
-    if (neverLonger(levelRule, globalRule)) {
-      return constraints.slice(1);
-    }
-  }
-  return constraints;
-}
-
-/** The server's `effective_rule` display label, in the editor's value style. */
-export function effectiveRuleLabel(
-  rule: RuleName,
-  globalRule: Rule,
-  levelRule: Rule,
-): string {
-  const constraints = effectiveConstraints(globalRule, levelRule);
-  if (!constraints.length) {
-    return t('No limit');
-  }
-  if (constraints.length === 1) {
-    return describeRuleValue(rule, constraints[0]);
-  }
-  return t('%(global)s and %(dashboard)s; both enforced', {
-    global: describeRuleValue(rule, constraints[0]),
-    dashboard: describeRuleValue(rule, constraints[1]),
-  });
-}
-
-/**
- * Whether `a` is stricter than `b`: `true` when `b` is unset or `a` always
- * fits inside `b` and not the other way, `false` when `b` always fits inside
- * `a`, `null` when they can't be compared.
- */
-export function stricterThan(a: RuleValue, b: Rule): boolean | null {
-  if (!b) {
-    return true;
-  }
-  if (neverLonger(b, a)) {
-    return false;
-  }
-  if (neverLonger(a, b)) {
-    return true;
-  }
-  return null;
-}
-
 /** A draft rule with both parts set, else `null`. */
 export function completeRule(draft: DraftRule): Rule {
   return draft.quantity !== null && draft.time_grain
@@ -347,7 +185,7 @@ export function completeRule(draft: DraftRule): Rule {
     : null;
 }
 
-/** The shape errors of a draft rule, by field, as the server's `_parse_rule`. */
+/** The shape errors of a draft rule, by field: what the form can tell alone. */
 export function ruleShapeErrors(
   rule: RuleName,
   draft: DraftRule,
@@ -370,22 +208,6 @@ export function ruleShapeErrors(
     };
   }
   return timeGrain ? {} : { time_grain: t('Select a unit.') };
-}
-
-const isZero = (...rules: Rule[]) => rules.some(rule => rule?.quantity === 0);
-
-/**
- * The server's zero-window check: a zero look-back and a zero look-forward, at
- * any level, leave no date range.
- */
-export function zeroWindowError(
-  globalPolicy: Policy | null,
-  value: Pick<Policy, 'max_look_back' | 'max_look_forward'>,
-): string | null {
-  return isZero(globalPolicy?.max_look_back ?? null, value.max_look_back) &&
-    isZero(globalPolicy?.max_look_forward ?? null, value.max_look_forward)
-    ? t("Look-back and look-forward can't both be 0: no time range would fit.")
-    : null;
 }
 
 export const DATASET_SAVE_CHECK_MAX_CHARTS = 50;

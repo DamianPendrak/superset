@@ -230,8 +230,11 @@ from superset.time_range_limits.policy import (
 )
 from superset.time_range_limits.save_check import (
     chart_datasets,
+    dashboard_dataset_policies,
     dashboard_save_check,
     DATASET_SAVE_CHECK_MAX_CHARTS,
+    editor_summary,
+    empty_save_check,
     load_stored_levels,
     proposed_policy,
     ProposedPolicyError,
@@ -1726,19 +1729,29 @@ class DashboardRestApi(
                 truncated = len(charts) > DATASET_SAVE_CHECK_MAX_CHARTS
                 charts = charts[:DATASET_SAVE_CHECK_MAX_CHARTS]
                 levels = load_stored_levels(chart_datasets(charts))
-                policy = proposed_policy(
+                summary = editor_summary(
                     kwargs["rison"],
                     dash.json_metadata,
-                    "dashboard",
+                    levels.global_limits,
                     lambda: stored_dashboard_limits(dash),
+                    dashboard_dataset_policies(dash),
                 )
-                result = dashboard_save_check(
-                    dash,
-                    levels,
-                    policy,
-                    datetime.now(),
-                    charts,
-                )
+                if summary["field_errors"]:
+                    result = {**empty_save_check()}
+                else:
+                    policy = proposed_policy(
+                        kwargs["rison"],
+                        dash.json_metadata,
+                        "dashboard",
+                        lambda: stored_dashboard_limits(dash),
+                    )
+                    result = dashboard_save_check(
+                        dash,
+                        levels,
+                        policy,
+                        datetime.now(),
+                        charts,
+                    )
         except TimeRangeLimitsUnavailableError as ex:
             return json_error_response(
                 [
@@ -1752,7 +1765,7 @@ class DashboardRestApi(
             if ex.status == 400:
                 return self.response_400(message=ex.messages)
             return self.response_422(message=ex.messages)
-        return self.response(200, result={**result, "truncated": truncated})
+        return self.response(200, result={**result, "truncated": truncated, **summary})
 
     @expose("/<id_or_slug>/time_range_limits/", methods=("PUT",))
     @validate_feature_flags([FEATURE_FLAG])

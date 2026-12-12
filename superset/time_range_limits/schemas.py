@@ -17,6 +17,8 @@
 from marshmallow import EXCLUDE, fields, Schema, validate
 
 CHART_RANGES_MAX_CHARTS = 50
+TIME_RANGE_CHECK_MAX_LEVELS = 500
+TIME_RANGE_CHECK_MAX_RANGES = 100
 
 
 class TimeRangeLimitsRuleSchema(Schema):
@@ -35,6 +37,12 @@ class TimeRangeLimitsPolicySchema(Schema):
 class TimeRangeLimitsTimeGrainSchema(Schema):
     value = fields.String()
     label = fields.String()
+
+
+class TimeRangeLimitsRuleLabelsSchema(Schema):
+    max_span = fields.String(allow_none=True)
+    max_look_back = fields.String(allow_none=True)
+    max_look_forward = fields.String(allow_none=True)
 
 
 class TimeRangeLimitsDisplayLabelsSchema(Schema):
@@ -56,6 +64,10 @@ class TimeRangeLimitsResponseSchema(Schema):
     )
     policy = fields.Nested(TimeRangeLimitsPolicySchema)
     display_labels = fields.Nested(TimeRangeLimitsDisplayLabelsSchema)
+    editor_labels = fields.Nested(
+        TimeRangeLimitsRuleLabelsSchema,
+        metadata={"description": "Each rule as the limits editors show it."},
+    )
     eligible_time_grains = fields.List(
         fields.Nested(TimeRangeLimitsTimeGrainSchema),
         metadata={"description": "The time grains a rule may use."},
@@ -83,6 +95,17 @@ class TimeRangeLimitsNeedsReviewSchema(Schema):
     reason = fields.String(
         metadata={"description": "LOOSER_THAN_GLOBAL or UNIT_MISMATCH"}
     )
+    global_applies = fields.Boolean(
+        metadata={"description": "The global rule always wins, so only it applies."}
+    )
+    global_label = fields.String(metadata={"description": "The global rule in words."})
+    level_label = fields.String(metadata={"description": "The level's rule in words."})
+
+
+class TimeRangeLimitsEffectiveLabelsSchema(Schema):
+    max_span = fields.String()
+    max_look_back = fields.String()
+    max_look_forward = fields.String()
 
 
 class TimeRangeLimitsDatasetErrorSchema(Schema):
@@ -118,6 +141,9 @@ class TimeRangeLimitsEditorNoticeSchema(Schema):
         validate=validate.OneOf(["turned_on", "tightened"]),
         metadata={"description": "turned_on or tightened"},
     )
+    limits = fields.String(
+        metadata={"description": "The global limits in words, at the server clock."}
+    )
 
 
 class TimeRangeLimitsDashboardSchema(Schema):
@@ -127,6 +153,20 @@ class TimeRangeLimitsDashboardSchema(Schema):
     dashboard = fields.Nested(TimeRangeLimitsPolicySchema)
     effective = fields.Nested(TimeRangeLimitsEffectiveSchema)
     needs_review = fields.List(fields.Nested(TimeRangeLimitsNeedsReviewSchema))
+    effective_labels = fields.Nested(
+        TimeRangeLimitsEffectiveLabelsSchema,
+        metadata={
+            "description": "What the global and the stored policy enforce together, "
+            "per rule, in the limits editor's words."
+        },
+    )
+    global_labels = fields.Nested(
+        TimeRangeLimitsRuleLabelsSchema,
+        metadata={
+            "description": "Each global rule in the limits editor's words; null "
+            "when unset."
+        },
+    )
     datasets = fields.List(
         fields.Nested(TimeRangeLimitsDatasetSchema),
         metadata={
@@ -181,6 +221,20 @@ class TimeRangeLimitsDatasetLimitsSchema(Schema):
     global_ = fields.Nested(TimeRangeLimitsPolicySchema, data_key="global")
     dataset = fields.Nested(TimeRangeLimitsPolicySchema)
     needs_review = fields.List(fields.Nested(TimeRangeLimitsNeedsReviewSchema))
+    effective_labels = fields.Nested(
+        TimeRangeLimitsEffectiveLabelsSchema,
+        metadata={
+            "description": "What the global and the stored policy enforce together, "
+            "per rule, in the limits editor's words."
+        },
+    )
+    global_labels = fields.Nested(
+        TimeRangeLimitsRuleLabelsSchema,
+        metadata={
+            "description": "Each global rule in the limits editor's words; null "
+            "when unset."
+        },
+    )
     eligible_time_grains = fields.List(
         fields.Nested(TimeRangeLimitsTimeGrainSchema),
         metadata={"description": "The time grains a rule may use."},
@@ -240,6 +294,19 @@ class TimeRangeLimitsRefusedFilterSchema(Schema):
     message = fields.String(allow_none=True)
 
 
+class TimeRangeLimitsDatasetRuleSchema(Schema):
+    rule = fields.String()
+    label = fields.String(metadata={"description": "The rule in the editor's words."})
+    both_apply = fields.Boolean(
+        metadata={"description": "The rule applies alongside the dashboard's."}
+    )
+
+
+class TimeRangeLimitsDatasetRulesSchema(Schema):
+    name = fields.String()
+    rules = fields.List(fields.Nested(TimeRangeLimitsDatasetRuleSchema))
+
+
 class TimeRangeLimitsChartsSchema(Schema):
     charts = fields.List(
         fields.Nested(TimeRangeLimitsRefusedChartSchema),
@@ -263,12 +330,47 @@ class TimeRangeLimitsChartsSchema(Schema):
             "the first 50 checked."
         }
     )
+    field_errors = fields.Dict(
+        keys=fields.String(),
+        values=fields.String(),
+        metadata={
+            "description": "The proposed policy's errors in the limits editor's "
+            "words, by <rule>.<field>; nothing else is checked while there are any."
+        },
+    )
+    effective_labels = fields.Nested(
+        TimeRangeLimitsEffectiveLabelsSchema,
+        metadata={
+            "description": "What the global and the proposed policy enforce "
+            "together, per rule, in the limits editor's words."
+        },
+    )
+    span_label = fields.String(
+        allow_none=True,
+        metadata={
+            "description": "The one span the global and the proposed policy "
+            "enforce together, in words; null when none or both apply."
+        },
+    )
+    dataset_rules = fields.List(
+        fields.Nested(TimeRangeLimitsDatasetRulesSchema),
+        metadata={
+            "description": "Dashboard check only: the chart datasets' rules that "
+            "are stricter than, or apply alongside, the proposed policy."
+        },
+    )
 
 
 class ChartRangesEntrySchema(Schema):
     key = fields.String(metadata={"description": "The caller's name for the chart."})
     query_context = fields.Dict(
         metadata={"description": "The body the chart sends to /api/v1/chart/data."}
+    )
+    open_time_filter = fields.Boolean(
+        metadata={
+            "description": "An empty Time Range filter is in scope: the chart is "
+            "judged with an open range too."
+        }
     )
 
 
@@ -322,8 +424,91 @@ class ChartRangesErrorSchema(Schema):
     body = fields.Dict(metadata={"description": "The chart route's JSON body."})
 
 
+class TimeRangeLimitSchema(Schema):
+    source = fields.String(metadata={"description": "global, dataset or dashboard."})
+    quantity = fields.Integer()
+    time_grain = fields.String()
+    count = fields.Integer(metadata={"description": "The time grain's count."})
+    unit = fields.String(metadata={"description": "The time grain's unit."})
+    sub_day = fields.Boolean()
+    label = fields.String(metadata={"description": "The rule's length in words."})
+
+
+class TimeRangeBoundSchema(Schema):
+    value = fields.String(metadata={"description": "Naive ISO, server-local."})
+    limit = fields.Nested(TimeRangeLimitSchema)
+    day_reason = fields.String(
+        metadata={"description": "Why a calendar day past the bound is disabled."}
+    )
+
+
+class TimeRangeBindingSpanSchema(Schema):
+    limit = fields.Nested(TimeRangeLimitSchema)
+    start = fields.String(metadata={"description": "The earliest start, naive ISO."})
+
+
+class TimeRangeLimitTextSchema(Schema):
+    span = fields.Nested(
+        TimeRangeBindingSpanSchema,
+        allow_none=True,
+        metadata={"description": "The span rule that binds at the range's end."},
+    )
+    parts = fields.String(metadata={"description": "The limits in words."})
+    line = fields.String(metadata={"description": "The limit line."})
+    dashboard_line = fields.String(
+        metadata={"description": "The limit line on a dashboard."}
+    )
+
+
+class TimeRangeResolvedLimitsSchema(TimeRangeLimitTextSchema):
+    max_span = fields.List(fields.Nested(TimeRangeLimitSchema))
+    earliest_start = fields.Nested(TimeRangeBoundSchema, allow_none=True)
+    latest_end = fields.Nested(TimeRangeBoundSchema, allow_none=True)
+
+
+class TimeRangeFailureSchema(Schema):
+    reason = fields.String(
+        metadata={
+            "description": "NO_VALID_RANGE, UNBOUNDED_RANGE, MAX_SPAN_EXCEEDED, "
+            "MAX_LOOK_BACK_EXCEEDED or MAX_LOOK_FORWARD_EXCEEDED."
+        }
+    )
+    rule = fields.String(allow_none=True)
+    field = fields.String(metadata={"description": "range, start or end."})
+    source = fields.String(allow_none=True)
+    limit = fields.Nested(TimeRangeLimitSchema, allow_none=True)
+    bound = fields.String(allow_none=True, metadata={"description": "Naive ISO."})
+    message = fields.String()
+    plain_message = fields.String(
+        metadata={"description": "The message off any dashboard."}
+    )
+    length = fields.String(
+        allow_none=True,
+        metadata={"description": "The range's length in the broken span's unit."},
+    )
+
+
+class ChartRangeFailureSchema(TimeRangeFailureSchema):
+    range = fields.Nested(ChartRangeSchema)
+
+
+class ChartRangesJudgementSchema(Schema):
+    status = fields.String(
+        metadata={"description": "valid, invalid, unbounded or unavailable."}
+    )
+    failures = fields.List(fields.Nested(ChartRangeFailureSchema))
+    earliest_start = fields.Nested(TimeRangeBoundSchema, allow_none=True)
+
+
 class ChartRangesChartSchema(Schema):
     key = fields.String()
+    judgement = fields.Nested(
+        ChartRangesJudgementSchema,
+        metadata={
+            "description": "Status ok only: the ranges judged with the limits the "
+            "chart data route applies."
+        },
+    )
     status = fields.String(metadata={"description": "ok or error."})
     ranges = fields.List(fields.Nested(ChartRangeSchema))
     non_temporal = fields.Boolean(
@@ -342,3 +527,49 @@ class ChartRangesResponseSchema(Schema):
     today = fields.String(metadata={"description": "Midnight of now, naive ISO."})
     timezone = fields.String()
     charts = fields.List(fields.Nested(ChartRangesChartSchema))
+
+
+class TimeRangeCheckLevelSchema(Schema):
+    source = fields.String(
+        required=True, validate=validate.OneOf(["global", "dataset", "dashboard"])
+    )
+    policy = fields.Dict(allow_none=True, required=True)
+
+
+class TimeRangeCheckRequestSchema(Schema):
+    levels = fields.List(
+        fields.Nested(TimeRangeCheckLevelSchema),
+        required=True,
+        validate=validate.Length(max=TIME_RANGE_CHECK_MAX_LEVELS),
+        metadata={"description": "The levels to judge with, in level order."},
+    )
+    time_ranges = fields.List(
+        fields.String(),
+        required=True,
+        validate=validate.Length(min=1, max=TIME_RANGE_CHECK_MAX_RANGES),
+        metadata={"description": "The time ranges to judge."},
+    )
+
+
+class TimeRangeCheckRangeSchema(TimeRangeLimitTextSchema):
+    time_range = fields.String()
+    status = fields.String(metadata={"description": "checked or error."})
+    since = fields.String(allow_none=True, metadata={"description": "Naive ISO."})
+    until = fields.String(allow_none=True, metadata={"description": "Naive ISO."})
+    failures = fields.List(fields.Nested(TimeRangeFailureSchema))
+    message = fields.String(metadata={"description": "Status error only."})
+
+
+class TimeRangeCheckResponseSchema(Schema):
+    now = fields.String(metadata={"description": "The server clock, naive ISO."})
+    today = fields.String(metadata={"description": "Midnight of now, naive ISO."})
+    timezone = fields.String()
+    unavailable = fields.Boolean(
+        metadata={"description": "A rule's time grain has no length."}
+    )
+    limits = fields.Nested(
+        TimeRangeResolvedLimitsSchema,
+        allow_none=True,
+        metadata={"description": "The levels merged, worded for a range with no end."},
+    )
+    ranges = fields.List(fields.Nested(TimeRangeCheckRangeSchema))

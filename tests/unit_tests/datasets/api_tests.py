@@ -1452,20 +1452,21 @@ def test_policy_param_dataset(
             }
         }
     elif case == "looser":
-        assert response.status_code == 422
-        assert response.json == {
-            "message": {
-                "policy.max_span.quantity": [
-                    "Dataset maximum span must be 45 days or less."
-                ]
-            }
+        # The editors' check answers field errors in their words, and lists
+        # nothing else until they are fixed.
+        assert response.status_code == 200
+        result = response.json["result"]
+        assert result["field_errors"] == {
+            "max_span.quantity": "Can't be longer than the admin limit (45 days)"
         }
+        assert result["effective_labels"]["max_span"] == "45 days"
+        assert result["charts"] == []
     else:
         assert response.status_code == 400
         assert response.json == {"message": "Not a valid rison/json argument"}
 
 
-def test_unchanged_needs_review_policy_not_422_dataset(
+def test_unchanged_needs_review_policy_has_no_field_errors_dataset(
     save_check_objects: dict[str, Any],  # noqa: F811
     client: Any,
     mocker: MockerFixture,
@@ -1482,7 +1483,9 @@ def test_unchanged_needs_review_policy_not_422_dataset(
     changed = _dataset_check(client, save_check_objects, rison(P(span=50)))
 
     assert unchanged.status_code == 200
-    assert changed.status_code == 422
+    assert unchanged.json["result"]["field_errors"] == {}
+    assert changed.status_code == 200
+    assert list(changed.json["result"]["field_errors"]) == ["max_span.quantity"]
 
 
 @pytest.mark.parametrize("who", ["admin", "not_editor", "cannot_see"])

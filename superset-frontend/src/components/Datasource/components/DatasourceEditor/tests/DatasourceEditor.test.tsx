@@ -37,7 +37,7 @@ import {
 import * as getBootstrapData from 'src/utils/getBootstrapData';
 import TimeRangeLimitsSection from 'src/components/TimeRangeLimits/TimeRangeLimitsSection';
 import { toDraft } from 'src/components/TimeRangeLimits/policyDraft';
-import type { Policy } from 'src/utils/timeRangeLimits';
+import type { Policy, RuleName } from 'src/utils/timeRangeLimits';
 import DatasourceEditor from '..';
 import {
   createProps,
@@ -1195,10 +1195,14 @@ const NO_LIMIT: Policy = {
   max_look_forward: null,
 };
 
-const limitsSection = (global: Policy = NO_LIMIT) => (
+const limitsSection = (
+  global: Policy = NO_LIMIT,
+  globalLabels?: Record<RuleName, string | null>,
+) => (
   <TimeRangeLimitsSection
     level="dataset"
     global={global}
+    globalLabels={globalLabels}
     value={toDraft(NO_LIMIT)}
     stored={NO_LIMIT}
     needsReview={[]}
@@ -1288,10 +1292,10 @@ test('the time range limits section follows a new slot value', async () => {
   rerender(
     <DatasourceEditor
       {...props}
-      timeRangeLimits={limitsSection({
-        ...NO_LIMIT,
-        max_span: { quantity: 2, time_grain: 'P1D' },
-      })}
+      timeRangeLimits={limitsSection(
+        { ...NO_LIMIT, max_span: { quantity: 2, time_grain: 'P1D' } },
+        { max_span: '2 days', max_look_back: null, max_look_forward: null },
+      )}
     />,
   );
 

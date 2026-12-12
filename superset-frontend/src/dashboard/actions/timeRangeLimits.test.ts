@@ -24,7 +24,12 @@ import { refreshChart } from 'src/components/Chart/chartAction';
 import { onRefresh } from 'src/dashboard/actions/dashboardState';
 import { dashboardInfoChanged } from 'src/dashboard/actions/dashboardInfo';
 import { buildV1ChartDataPayload } from 'src/explore/exploreUtils';
-import type { ChartRange } from 'src/utils/timeRangeLimits';
+import type { ChartRange, ServerFailure } from 'src/utils/timeRangeLimits';
+import {
+  serverLimit,
+  spanFailure,
+  unboundedFailure,
+} from 'spec/helpers/timeRangeLimitsServer';
 import {
   acknowledgeEditorNotice,
   attributeChartFailures,
@@ -80,6 +85,51 @@ const LAST_YEAR: ChartRange = {
 let ranges: Record<number, ChartRange[]> = {};
 let nonTemporalCharts: number[] = [];
 
+type JudgedFailure = ServerFailure & { range: ChartRange };
+type Judgement = {
+  status: 'valid' | 'invalid' | 'unbounded' | 'unavailable';
+  failures: JudgedFailure[];
+  earliest_start: null;
+};
+
+/** The open range the server judges first for an empty Time Range filter. */
+const OPEN_FILTER_RANGE: ChartRange = {
+  since: null,
+  until: null,
+  time_offset: null,
+  source: [{ kind: 'time_range', query_index: 0, index: null }],
+};
+
+const DASHBOARD_SPAN = serverLimit(90, 'P1D', '90 days', 'dashboard');
+
+/**
+ * The server's judgement of these fixtures with the dashboard's 90-day span:
+ * a range open at both ends is unbounded, the year-long one too long.
+ */
+function serverJudgement(
+  chartRanges: ChartRange[],
+  openTimeFilter: boolean,
+): Judgement {
+  const judged = openTimeFilter
+    ? [OPEN_FILTER_RANGE, ...chartRanges]
+    : chartRanges;
+  const failures = judged.flatMap((range): JudgedFailure[] => {
+    if (range.since === null && range.until === null) {
+      return [{ ...unboundedFailure(), range }];
+    }
+    if (range.since === LAST_YEAR.since) {
+      return [{ ...spanFailure(DASHBOARD_SPAN, '365 days'), range }];
+    }
+    return [];
+  });
+  const [first] = failures;
+  let status: Judgement['status'] = 'valid';
+  if (first) {
+    status = first.reason === 'UNBOUNDED_RANGE' ? 'unbounded' : 'invalid';
+  }
+  return { status, failures, earliest_start: null };
+}
+
 const answerRanges = ({ options }: { options: { body?: unknown } }) => ({
   result: {
     now: '2026-10-30T12:00:00',
@@ -88,15 +138,20 @@ const answerRanges = ({ options }: { options: { body?: unknown } }) => ({
     charts: JSON.parse(String(options.body)).charts.map((entry: JsonObject) => {
       const formData = (entry.form_data ??
         (entry.query_context as JsonObject).form_data) as JsonObject;
+      const chartRanges = ranges[formData.slice_id as number] ?? [];
       return {
         key: entry.key,
         status: 'ok',
-        ranges: ranges[formData.slice_id as number] ?? [],
+        ranges: chartRanges,
         ...(nonTemporalCharts.includes(formData.slice_id as number) && {
           non_temporal: true,
         }),
         dataset_id: 7,
         dashboard_id: DASHBOARD_ID,
+        judgement: serverJudgement(
+          chartRanges,
+          entry.open_time_filter === true,
+        ),
       };
     }),
   },
@@ -165,6 +220,19 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const gets = () => fetchMock.callHistory.calls(LIMITS_URL);
 const rangeCalls = () => fetchMock.callHistory.calls(RANGES_URL);
 const posts = () => fetchMock.callHistory.calls(CHART_DATA_URL);
+
+/** The chart ranges entries every call sent, in order. */
+const sentEntries = () =>
+  rangeCalls().flatMap(
+    call => JSON.parse(String(call.options.body)).charts as JsonObject[],
+  );
+
+const entryOf = (chartId: number) =>
+  sentEntries().find(
+    entry =>
+      ((entry.query_context as JsonObject).form_data as JsonObject).slice_id ===
+      chartId,
+  );
 
 beforeAll(() => {
   fetchMock.mockGlobal();
@@ -388,13 +456,31 @@ test('N charts asking in the same tick make one endpoint call', async () => {
   });
 });
 
-test('each chart is judged with its own dataset policy, and the dashboard policy only when the server applies it', async () => {
+test("each chart takes its own judgement from the server's answer, whichever levels the server applied", async () => {
   const SPAN_3 = { ...SPAN_90, max_span: { quantity: 3, time_grain: 'P1D' } };
+  // dataset 8 and the dashboard set a 3-day span; the server judges each
+  // chart with its dataset, and with the dashboard only when it applies it.
   const answers: Record<number, [number, number | null]> = {
     1: [7, null],
     2: [8, null],
     3: [7, DASHBOARD_ID],
     4: [8, DASHBOARD_ID],
+  };
+  const tooLong = (source: 'dataset' | 'dashboard'): Judgement => ({
+    status: 'invalid',
+    failures: [
+      {
+        ...spanFailure(serverLimit(3, 'P1D', '3 days', source), '7 days'),
+        range: LAST_WEEK,
+      },
+    ],
+    earliest_start: null,
+  });
+  const judgements: Record<number, Judgement> = {
+    1: { status: 'valid', failures: [], earliest_start: null },
+    2: tooLong('dataset'),
+    3: tooLong('dashboard'),
+    4: tooLong('dataset'),
   };
   fetchMock.removeRoutes();
   fetchMock.post(
@@ -414,6 +500,7 @@ test('each chart is judged with its own dataset policy, and the dashboard policy
               ranges: [LAST_WEEK],
               dataset_id: answers[chartId][0],
               dashboard_id: answers[chartId][1],
+              judgement: judgements[chartId],
             };
           },
         ),
@@ -441,8 +528,24 @@ test('each chart is judged with its own dataset policy, and the dashboard policy
 
   expect(results).toEqual([true, false, false, false]);
   expect(holdOf(store, 1).status).toBe('valid');
-  expect(holdOf(store, 2).status).toBe('invalid');
-  expect(holdOf(store, 3).status).toBe('invalid');
+  expect(holdOf(store, 2)).toMatchObject({
+    status: 'invalid',
+    failures: [
+      expect.objectContaining({
+        reason: 'MAX_SPAN_EXCEEDED',
+        limit: expect.objectContaining({ source: 'dataset' }),
+        range: LAST_WEEK,
+      }),
+    ],
+  });
+  expect(holdOf(store, 3)).toMatchObject({
+    status: 'invalid',
+    failures: [
+      expect.objectContaining({
+        limit: expect.objectContaining({ source: 'dashboard' }),
+      }),
+    ],
+  });
   expect(holdOf(store, 4).status).toBe('invalid');
 });
 
@@ -582,6 +685,7 @@ test.each(['No filter', undefined])(
     await expect(
       dispatchOn(store, checkChartRanges(1, formDataOf(1))),
     ).resolves.toBe(false);
+    expect(entryOf(1)?.open_time_filter).toBe(true);
     expect(holdOf(store, 1)).toMatchObject({
       status: 'unbounded',
       attribution: {
@@ -594,9 +698,11 @@ test.each(['No filter', undefined])(
     await expect(
       dispatchOn(store, checkChartRanges(2, formDataOf(2))),
     ).resolves.toBe(true);
+    expect(entryOf(2)).not.toHaveProperty('open_time_filter');
     await expect(
       dispatchOn(store, checkChartRanges(3, formDataOf(3))),
     ).resolves.toBe(true);
+    expect(entryOf(3)?.open_time_filter).toBe(true);
   },
 );
 
@@ -620,6 +726,7 @@ test.each([false, true])(
     await expect(
       dispatchOn(store, checkChartRanges(1, formDataOf(1))),
     ).resolves.toBe(true);
+    expect(entryOf(1)).not.toHaveProperty('open_time_filter');
   },
 );
 
@@ -1418,7 +1525,18 @@ test.each([false, true])(
         ) => {
           const form = (entries[index].query_context as JsonObject)
             .form_data as JsonObject;
-          return { ...answer, dataset_id: form.slice_id === 1 ? 7 : 8 };
+          // The server can't load dataset 7's limits.
+          return form.slice_id === 1
+            ? {
+                ...answer,
+                dataset_id: 7,
+                judgement: {
+                  status: 'unavailable' as const,
+                  failures: [],
+                  earliest_start: null,
+                },
+              }
+            : { ...answer, dataset_id: 8 };
         },
       );
       return response;

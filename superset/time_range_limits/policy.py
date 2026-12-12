@@ -745,6 +745,186 @@ def _looser_than(
     return f"{rule}.{field}", message
 
 
+def describe_rule_value(rule: str, value: Rule, duration: str | None = None) -> str:
+    """
+    A rule value as the limits editors show it: "1 year", "2 years ago",
+    "1 week from now", or "Today" / "Now" for a zero look-back or look-forward.
+    ``duration`` replaces the length text.
+    """
+    if duration is None:
+        duration = _describe_limit(
+            Constraint("global", value.quantity, value.time_grain)
+        )
+    if rule == "max_span":
+        return duration
+    if value.quantity == 0:
+        return _("Now") if _grain_sub_day(value.time_grain) else _("Today")
+    if rule == "max_look_back":
+        return _("%(duration)s ago", duration=duration)
+    return _("%(duration)s from now", duration=duration)
+
+
+def editor_rule_labels(limits: TimeRangeLimits | None) -> dict[str, str | None]:
+    """Each rule of a policy as the limits editors show it, ``None`` when unset."""
+    return {
+        rule: describe_rule_value(rule, value)
+        if (value := getattr(limits or TimeRangeLimits(), rule)) is not None
+        else None
+        for rule in RULES
+    }
+
+
+def _editor_looser_message(rule: str, limit: Rule) -> str:
+    described = describe_rule_value(rule, limit)
+    if rule == "max_span":
+        return _("Can't be longer than the admin limit (%(limit)s)", limit=described)
+    if rule == "max_look_back":
+        return _("Can't be earlier than the admin limit (%(limit)s)", limit=described)
+    return _("Can't be later than the admin limit (%(limit)s)", limit=described)
+
+
+def editor_field_errors(
+    policy: TimeRangeLimits | None,
+    stored: dict[str, Any] | None,
+    global_limits: TimeRangeLimits | None,
+) -> dict[str, str]:
+    """
+    The errors the dashboard and dataset limits editors show for an edited
+    policy, by ``<rule>.<field>``: ``check_stricter_than_global``'s checks in
+    the editor's words. Only rules that differ from ``stored`` (the raw stored
+    policy, ``None`` when there is none) are checked.
+    """
+    if policy is None:
+        return {}
+    stored = stored or {}
+    global_limits = global_limits or TimeRangeLimits()
+    changed = {rule for rule in RULES if _changed(policy, stored, rule)}
+    errors: dict[str, str] = {}
+    for rule in RULES:
+        value, limit = getattr(policy, rule), getattr(global_limits, rule)
+        if rule not in changed or value is None or limit is None:
+            continue
+        if (field := _override_field(value, limit)) is not None:
+            errors[f"{rule}.{field}"] = _editor_looser_message(rule, limit)
+    if (
+        changed & {"max_look_back", "max_look_forward"}
+        and _is_zero(global_limits.max_look_back, policy.max_look_back)
+        and _is_zero(global_limits.max_look_forward, policy.max_look_forward)
+    ):
+        errors.setdefault(
+            "max_look_forward.quantity",
+            _("Look-back and look-forward can't both be 0: no time range would fit."),
+        )
+    return errors
+
+
+def _effective_constraints(
+    global_rule: Rule | None, level_rule: Rule | None, source: str = "dashboard"
+) -> list[Constraint]:
+    rules = [
+        Constraint(name, rule.quantity, rule.time_grain)
+        for name, rule in (("global", global_rule), (source, level_rule))
+        if rule is not None
+    ]
+    if global_rule is not None and level_rule is not None:
+        if never_longer(global_rule, level_rule):
+            return rules[:1]
+        if never_longer(level_rule, global_rule):
+            return rules[1:]
+    return rules
+
+
+def editor_effective_labels(
+    global_limits: TimeRangeLimits | None, level_limits: TimeRangeLimits | None
+) -> dict[str, str]:
+    """
+    What the global and a dashboard or dataset policy enforce together, per
+    rule, in the editors' words: "No limit", one value, or both values when
+    neither is always the stricter.
+    """
+    labels: dict[str, str] = {}
+    for rule in RULES:
+        constraints = _effective_constraints(
+            getattr(global_limits or TimeRangeLimits(), rule),
+            getattr(level_limits or TimeRangeLimits(), rule),
+        )
+        values = [
+            describe_rule_value(rule, Rule(item.quantity, item.time_grain))
+            for item in constraints
+        ]
+        if not values:
+            labels[rule] = _("No limit")
+        elif len(values) == 1:
+            labels[rule] = values[0]
+        else:
+            labels[rule] = _(
+                "%(global)s and %(dashboard)s; both enforced",
+                **{"global": values[0], "dashboard": values[1]},
+            )
+    return labels
+
+
+def _stricter_than(value: Rule, limit: Rule | None) -> bool | None:
+    """
+    ``True`` when ``value`` always fits inside ``limit`` (or there is no
+    limit) and not the other way, ``False`` when ``limit`` always fits inside
+    ``value``, ``None`` when they can't be compared.
+    """
+    if limit is None:
+        return True
+    if never_longer(limit, value):
+        return False
+    if never_longer(value, limit):
+        return True
+    return None
+
+
+def dataset_rule_notes(
+    datasets: Sequence[tuple[str, TimeRangeLimits | None]],
+    global_limits: TimeRangeLimits | None,
+    dashboard_limits: TimeRangeLimits | None,
+) -> list[dict[str, Any]]:
+    """
+    The rules of the dashboard's datasets that are stricter than what the
+    global and the edited dashboard policy enforce, or that apply alongside it:
+    ``[{"name", "rules": [{"rule", "label", "both_apply"}]}]``, datasets with
+    no such rule left out.
+    """
+    notes: list[dict[str, Any]] = []
+    for name, limits in datasets:
+        rules: list[dict[str, Any]] = []
+        for rule in RULES:
+            if (value := getattr(limits or TimeRangeLimits(), rule)) is None:
+                continue
+            constraints = [
+                Rule(item.quantity, item.time_grain)
+                for item in _effective_constraints(
+                    getattr(global_limits or TimeRangeLimits(), rule),
+                    getattr(dashboard_limits or TimeRangeLimits(), rule),
+                )
+            ]
+            label = describe_rule_value(rule, value)
+            if all(_stricter_than(value, item) is True for item in constraints):
+                rules.append({"rule": rule, "label": label, "both_apply": False})
+            elif not any(never_longer(item, value) for item in constraints):
+                rules.append({"rule": rule, "label": label, "both_apply": True})
+        if rules:
+            notes.append({"name": name, "rules": rules})
+    return notes
+
+
+def single_span_label(
+    global_limits: TimeRangeLimits | None, level_limits: TimeRangeLimits | None
+) -> str | None:
+    """The one span the global and a level policy enforce together, in words;
+    ``None`` when there is none or both apply."""
+    constraints = _effective_constraints(
+        (global_limits or TimeRangeLimits()).max_span,
+        (level_limits or TimeRangeLimits()).max_span,
+    )
+    return _describe_limit(constraints[0]) if len(constraints) == 1 else None
+
+
 def _is_zero(*rules: Rule | None) -> bool:
     return any(rule is not None and rule.quantity == 0 for rule in rules)
 
@@ -1453,6 +1633,140 @@ class DateRangeFailure:
     source: str | None
     message: str
     limit: Constraint | None
+    # The picker field the failure belongs to: "range", "start" or "end".
+    field: str = "range"
+    # The earliest start the span or look-back allows, or the exclusive latest
+    # end the look-forward allows.
+    bound: datetime | None = None
+
+
+def _range_failures(
+    since: datetime, until: datetime, limits: ResolvedTimeRangeLimits
+) -> list[tuple[str, str, str, Constraint, datetime, str]]:
+    """Every rule a closed range breaks: too long, too early, too late."""
+    found: list[tuple[str, str, str, Constraint, datetime, str]] = []
+    start, end = limits.earliest_start, limits.latest_end
+    binding = _binding_span(until, limits.max_span)
+    if binding is not None and since < binding[1]:
+        limit = binding[0]
+        found.append(
+            (
+                "MAX_SPAN_EXCEEDED",
+                "max_span",
+                "range",
+                limit,
+                binding[1],
+                _(
+                    "Range can't be longer than %(limit)s. This one is %(length)s.",
+                    limit=_describe_limit(limit),
+                    length=_describe_length(since, until, _length_unit(limit)),
+                ),
+            )
+        )
+    if start is not None and since < start.value - start.slack:
+        found.append(
+            (
+                "MAX_LOOK_BACK_EXCEEDED",
+                "max_look_back",
+                "start",
+                start.limit,
+                start.value,
+                _("Start can't be earlier than %(date)s.", date=_describe_start(start)),
+            )
+        )
+    if end is not None and until > end.value + end.slack:
+        found.append(
+            (
+                "MAX_LOOK_FORWARD_EXCEEDED",
+                "max_look_forward",
+                "end",
+                end.limit,
+                end.value,
+                _("End can't be later than %(date)s.", date=_describe_end(end)),
+            )
+        )
+    return found
+
+
+def date_range_failures(
+    since: datetime | None,
+    until: datetime | None,
+    limits: ResolvedTimeRangeLimits,
+    *,
+    time_offset: str | None = None,
+    dashboard_id: int | None = None,
+    filter_preview: bool = False,
+) -> list[DateRangeFailure]:
+    """
+    Every way one time range breaks resolved limits, in the order
+    ``validate_date_range`` checks them: an impossible policy or an open range
+    is the only failure; otherwise the range too long, starting too early and
+    ending too late, each one that applies. Empty when the range fits. Raises
+    ``ValueError`` when ``since > until``, before any other check.
+    ``filter_preview`` marks a new native filter's preview in the filter
+    settings, which gets the editor's open-range message even with a dashboard.
+    """
+    if since is not None and until is not None and since > until:
+        raise ValueError("since must not be later than until")
+
+    start, end = limits.earliest_start, limits.latest_end
+    failures: list[DateRangeFailure]
+    if start is not None and end is not None and start.value >= end.value:
+        failures = [
+            DateRangeFailure(
+                reason_code="NO_VALID_RANGE",
+                rule=None,
+                source=None,
+                message=_(
+                    "No time range fits the limits: the earliest start "
+                    "(%(earliest)s) is not before the latest end (%(latest)s). "
+                    "Ask an editor or admin to fix the limits.",
+                    earliest=_describe_start(start),
+                    latest=_describe_end(end),
+                ),
+                limit=None,
+            )
+        ]
+    elif since is None or until is None:
+        failures = [
+            DateRangeFailure(
+                reason_code="UNBOUNDED_RANGE",
+                rule=None,
+                source=None,
+                message=_unbounded_message(since, dashboard_id, filter_preview),
+                limit=None,
+                field="end" if since is not None else "range",
+            )
+        ]
+    else:
+        failures = [
+            DateRangeFailure(
+                reason_code=reason,
+                rule=rule,
+                source=limit.source,
+                message=message,
+                limit=limit,
+                field=field_name,
+                bound=bound,
+            )
+            for reason, rule, field_name, limit, bound, message in _range_failures(
+                since, until, limits
+            )
+        ]
+
+    if time_offset is None:
+        return failures
+    return [
+        dataclasses.replace(
+            failure,
+            message=_(
+                'Time comparison "%(offset)s": %(message)s',
+                offset=time_offset,
+                message=failure.message,
+            ),
+        )
+        for failure in failures
+    ]
 
 
 def date_range_failure(
@@ -1466,70 +1780,18 @@ def date_range_failure(
 ) -> DateRangeFailure | None:
     """
     The first way one time range breaks resolved limits, or ``None`` when it
-    fits. Same checks, order and message as ``validate_date_range``, but builds
-    no error. Raises ``ValueError`` when ``since > until``, before any other
-    check. ``filter_preview`` marks a new native filter's preview in the filter
-    settings, which gets the editor's open-range message even with a dashboard.
+    fits: the first of ``date_range_failures``. Same checks, order and message
+    as ``validate_date_range``, but builds no error.
     """
-    if since is not None and until is not None and since > until:
-        raise ValueError("since must not be later than until")
-
-    reason: str | None = None
-    message = ""
-    rule: str | None = None
-    limit: Constraint | None = None
-    binding = (
-        _binding_span(until, limits.max_span)
-        if since is not None and until is not None
-        else None
+    failures = date_range_failures(
+        since,
+        until,
+        limits,
+        time_offset=time_offset,
+        dashboard_id=dashboard_id,
+        filter_preview=filter_preview,
     )
-    start, end = limits.earliest_start, limits.latest_end
-    if start is not None and end is not None and start.value >= end.value:
-        reason = "NO_VALID_RANGE"
-        message = _(
-            "No time range fits the limits: the earliest start (%(earliest)s) is not "
-            "before the latest end (%(latest)s). Ask an editor or admin to fix the "
-            "limits.",
-            earliest=_describe_start(start),
-            latest=_describe_end(end),
-        )
-    elif since is None or until is None:
-        reason = "UNBOUNDED_RANGE"
-        message = _unbounded_message(since, dashboard_id, filter_preview)
-    elif binding is not None and since < binding[1]:
-        reason, rule = "MAX_SPAN_EXCEEDED", "max_span"
-        limit = binding[0]
-        message = _(
-            "Range can't be longer than %(limit)s. This one is %(length)s.",
-            limit=_describe_limit(limit),
-            length=_describe_length(since, until, _length_unit(limit)),
-        )
-    elif start is not None and since < start.value - start.slack:
-        reason, rule = "MAX_LOOK_BACK_EXCEEDED", "max_look_back"
-        limit = start.limit
-        message = _(
-            "Start can't be earlier than %(date)s.", date=_describe_start(start)
-        )
-    elif end is not None and until > end.value + end.slack:
-        reason, rule = "MAX_LOOK_FORWARD_EXCEEDED", "max_look_forward"
-        limit = end.limit
-        message = _("End can't be later than %(date)s.", date=_describe_end(end))
-
-    if reason is None:
-        return None
-    if time_offset is not None:
-        message = _(
-            'Time comparison "%(offset)s": %(message)s',
-            offset=time_offset,
-            message=message,
-        )
-    return DateRangeFailure(
-        reason_code=reason,
-        rule=rule,
-        source=limit.source if limit is not None else None,
-        message=message,
-        limit=limit,
-    )
+    return failures[0] if failures else None
 
 
 def validate_date_range(
@@ -1643,16 +1905,7 @@ def effective_rule(
     When one rule is never longer than the other only that one is kept, a tie
     keeping the global one; otherwise both are kept.
     """
-    rules = [
-        Constraint(source, rule.quantity, rule.time_grain)
-        for source, rule in (("global", global_rule), ("dashboard", dashboard_rule))
-        if rule is not None
-    ]
-    if global_rule is not None and dashboard_rule is not None:
-        if never_longer(global_rule, dashboard_rule):
-            rules = rules[:1]
-        elif never_longer(dashboard_rule, global_rule):
-            rules = rules[1:]
+    rules = _effective_constraints(global_rule, dashboard_rule)
     if not rules:
         label = _("No limit")
     elif len(rules) == 1:
@@ -1673,9 +1926,9 @@ def effective_rule(
 
 def needs_review(
     global_limits: TimeRangeLimits | None, dashboard_limits: TimeRangeLimits | None
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """The dashboard rules the global one overrides, with the reason."""
-    review: list[dict[str, str]] = []
+    review: list[dict[str, Any]] = []
     for rule in RULES:
         value = getattr(dashboard_limits or TimeRangeLimits(), rule)
         limit = getattr(global_limits or TimeRangeLimits(), rule)
@@ -1684,7 +1937,20 @@ def needs_review(
         if (field := _override_field(value, limit)) is None:
             continue
         reason = "LOOSER_THAN_GLOBAL" if field == "quantity" else "UNIT_MISMATCH"
-        review.append({"rule": rule, "reason": reason})
+        review.append(
+            {
+                "rule": rule,
+                "reason": reason,
+                # Whether the global rule always wins, so only it applies.
+                "global_applies": never_longer(limit, value),
+                "global_label": _describe_limit(
+                    Constraint("global", limit.quantity, limit.time_grain)
+                ),
+                "level_label": _describe_limit(
+                    Constraint("dashboard", value.quantity, value.time_grain)
+                ),
+            }
+        )
     return review
 
 
@@ -1707,6 +1973,7 @@ def global_limits_payload() -> dict[str, Any]:
         "revision": 0,
         "policy": policy_as_dict(global_limits),
         "display_labels": display_labels,
+        "editor_labels": editor_rule_labels(global_limits),
         "eligible_time_grains": eligible_time_grain_options(),
     }
 
@@ -1844,6 +2111,8 @@ def dashboard_limits_payload(
             **effective,
         },
         "needs_review": needs_review(global_limits, dashboard_limits),
+        "effective_labels": editor_effective_labels(global_limits, dashboard_limits),
+        "global_labels": editor_rule_labels(global_limits),
         "datasets": datasets,
         "timezone": server_timezone(now),
         "eligible_time_grains": eligible_time_grain_options(),
@@ -1865,6 +2134,8 @@ def dataset_limits_payload(table: SqlaTable) -> dict[str, Any]:
         "global": policy_as_dict(global_limits),
         "dataset": policy_as_dict(dataset_limits),
         "needs_review": needs_review(global_limits, dataset_limits),
+        "effective_labels": editor_effective_labels(global_limits, dataset_limits),
+        "global_labels": editor_rule_labels(global_limits),
         "eligible_time_grains": eligible_time_grain_options(),
         "time_grain_labels": time_grain_labels(),
     }

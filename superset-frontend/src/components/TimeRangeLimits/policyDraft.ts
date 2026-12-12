@@ -27,7 +27,6 @@ import {
   DraftRule,
   FieldErrors,
   hasLimits,
-  looserThanGlobal,
   Policy,
   Rule,
   RULE_NAMES,
@@ -35,7 +34,6 @@ import {
   ruleShapeErrors,
   Source,
   TimeGrain,
-  zeroWindowError,
 } from 'src/utils/timeRangeLimits';
 
 export type TimeRangeLimitsState = 'loading' | 'ready' | 'failed' | 'noUnits';
@@ -136,42 +134,28 @@ export function policyPayload(draft: DraftPolicy): PolicyPayload | null {
 }
 
 /**
- * The client errors of an edited policy, by `<rule>.<field>`, as the server's
- * shape and `check_stricter_than_global` checks. Only changed rules are
- * checked, so an untouched stale value never blocks a save.
+ * The shape errors of an edited policy, by `<rule>.<field>`: what the form
+ * can tell alone. Only changed rules are checked, so an untouched stale value
+ * never blocks a save. The comparisons with the global policy come back from
+ * the server's save check.
  */
 export function validateTimeRangeLimits({
-  global,
   value,
   stored,
 }: {
-  global: Policy | null;
   value: DraftPolicy;
   stored: Policy | null;
 }): FieldErrors {
   const errors: FieldErrors = {};
-  const changed = RULE_NAMES.filter(rule =>
+  RULE_NAMES.filter(rule =>
     ruleChanged(value[rule], stored?.[rule] ?? null),
-  );
-  changed.forEach(rule => {
-    const shape = ruleShapeErrors(rule, value[rule]);
-    Object.entries(shape).forEach(([field, message]) => {
-      errors[`${rule}.${field}`] = message;
-    });
-    const complete = completeRule(value[rule]);
-    if (!Object.keys(shape).length && complete) {
-      const looser = looserThanGlobal(rule, complete, global?.[rule] ?? null);
-      if (looser) {
-        errors[`${rule}.${looser.field}`] = looser.message;
-      }
-    }
+  ).forEach(rule => {
+    Object.entries(ruleShapeErrors(rule, value[rule])).forEach(
+      ([field, message]) => {
+        errors[`${rule}.${field}`] = message;
+      },
+    );
   });
-  if (changed.some(rule => rule !== 'max_span')) {
-    const zero = zeroWindowError(global, draftToPolicy(value));
-    if (zero && !errors['max_look_forward.quantity']) {
-      errors['max_look_forward.quantity'] = zero;
-    }
-  }
   return errors;
 }
 

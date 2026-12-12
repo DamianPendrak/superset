@@ -30,11 +30,11 @@ import {
 } from 'spec/helpers/testing-library';
 import { CHART_RENDERING_SUCCEEDED } from 'src/components/Chart/chartAction';
 import FiltersConfigModal from '../FiltersConfigModal';
+import { checkedTimeRanges } from 'spec/helpers/timeRangeLimitsServer';
 import {
   MainPreset,
   mockServer,
   timeFilter,
-  TIME_RANGE,
 } from './FiltersConfigForm.timeRangeLimits.testHelpers';
 
 const SET_DATASOURCE = 'TEST_SET_CHART_DATASOURCE';
@@ -71,9 +71,8 @@ afterEach(() => {
 });
 
 const defaultChecks = () =>
-  fetchMock.callHistory
-    .calls(TIME_RANGE)
-    .filter(call => /Last.month/.test(decodeURIComponent(call.url))).length;
+  checkedTimeRanges().filter(timeRanges => timeRanges.includes('Last month'))
+    .length;
 
 const settle = () => new Promise(done => setTimeout(done, 500));
 
