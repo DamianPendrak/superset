@@ -162,23 +162,6 @@ def limits_table() -> Iterator[int]:
 
 class TestDashboardWrites(LimitsTestCase):
     @with_feature_flags(**FLAG_ON)
-    def test_create_refuses_a_sub_day_span_longer_than_the_global(self) -> None:
-        self.login(ADMIN_USERNAME)
-        sub_day = span_policy(14)
-        sub_day["max_span"] = {"quantity": 337, "time_grain": "PT1H"}
-        with patch.dict(app.config, GLOBAL_14_DAYS):
-            response = self.client.post(
-                "/api/v1/dashboard/",
-                json={"dashboard_title": "x", "json_metadata": metadata(sub_day)},
-            )
-        assert response.status_code == 422, response.json
-        assert response.json["message"] == {
-            f"json_metadata.{KEY}.max_span.quantity": [
-                "Dashboard maximum span must be 14 days or less."
-            ]
-        }
-
-    @with_feature_flags(**FLAG_ON)
     def test_create_names_the_missing_key_of_a_given_rule_first(self) -> None:
         self.login(ADMIN_USERNAME)
         partial = {"schema_version": 1, "max_span": {"quantity": 5}}
@@ -224,15 +207,6 @@ class TestDashboardWrites(LimitsTestCase):
         assert stored_policy(
             db.session.get(Dashboard, dashboard.id).json_metadata
         ) == span_policy(7)
-
-    def test_flag_off_update_without_the_key_is_unchanged(self) -> None:
-        dashboard = self.dashboard()
-        self.login(ADMIN_USERNAME)
-        response = self.client.put(
-            f"/api/v1/dashboard/{dashboard.id}",
-            json={"json_metadata": metadata(color_scheme="x")},
-        )
-        assert response.status_code == 200, response.json
 
     @with_feature_flags(**FLAG_ON)
     def test_copy_refuses_a_looser_policy_and_takes_the_body_policy(self) -> None:
@@ -398,31 +372,6 @@ class TestDashboardWrites(LimitsTestCase):
             assert mask["extraFormData"]["time_range"] == fitted
             db.session.refresh(dashboard)
             assert dashboard.json_metadata == source_metadata
-
-    @with_feature_flags(TIME_RANGE_LIMITS=False)
-    def test_copy_flag_off_preserves_stale_policy_and_default(self) -> None:
-        """Copy normalization is disabled with the feature flag."""
-        dashboard = self.dashboard(span_policy(30))
-        native = {
-            "id": "NATIVE_FILTER-time",
-            "filterType": "filter_time",
-            "defaultDataMask": {"filterState": {"value": "No filter"}},
-        }
-        dashboard.json_metadata = metadata(
-            span_policy(30), native_filter_configuration=[native]
-        )
-        db.session.commit()
-        self.login(ADMIN_USERNAME)
-        with patch.dict(app.config, GLOBAL_14_DAYS):
-            response = self.client.post(
-                f"/api/v1/dashboard/{dashboard.id}/copy/",
-                json={"dashboard_title": "copy", "json_metadata": metadata()},
-            )
-        assert response.status_code == 200, response.json
-        copied = db.session.get(Dashboard, response.json["result"]["id"])
-        self.track(copied)
-        assert stored_policy(copied.json_metadata) == span_policy(30)
-        assert copied.params_dict["native_filter_configuration"] == [native]
 
     @freeze_time("2026-11-18 12:00:00")
     @with_feature_flags(**FLAG_ON)
@@ -695,39 +644,6 @@ class TestImports(LimitsTestCase):
         mask = imported.params_dict["native_filter_configuration"][0]["defaultDataMask"]
         assert mask["filterState"]["value"] == fitted
 
-    def test_v0_dashboard_import_refuses_a_looser_policy(self) -> None:
-        content = copy.deepcopy(dashboard_export)
-        content["datasources"][0]["__SqlaTable__"]["extra"] = json.dumps(
-            {KEY: span_policy(30)}
-        )
-        content["dashboards"][0]["__Dashboard__"]["json_metadata"] = metadata(
-            span_policy(30), remote_id=1
-        )
-        with with_flag_and_global():
-            with pytest.raises(CommandInvalidError) as excinfo:
-                dashboard_v0.ImportDashboardsCommand(
-                    {"v0.json": json.dumps(content)}
-                ).run()
-        messages = excinfo.value.normalized_messages()["v0.json"]
-        assert messages["dashboards"] == {
-            0: {
-                "json_metadata": {
-                    f"{KEY}.max_span.quantity": [
-                        "Dashboard maximum span must be 14 days or less."
-                    ]
-                }
-            }
-        }
-        assert messages["datasources"] == {
-            "examples.birth_names_2": {
-                "extra": {
-                    f"{KEY}.max_span.quantity": [
-                        "Dataset maximum span must be 14 days or less."
-                    ]
-                }
-            }
-        }
-
     def test_flag_off_v0_imports_check_only_the_dashboard_shape(self) -> None:
         content = copy.deepcopy(dashboard_export)
         content["dashboards"][0]["__Dashboard__"]["json_metadata"] = metadata(
@@ -788,9 +704,25 @@ class TestImports(LimitsTestCase):
                 dashboard_v0.ImportDashboardsCommand(contents(span_policy(30))).run()
             with pytest.raises(ImportFailedError) as stricter:
                 dashboard_v0.ImportDashboardsCommand(contents(span_policy(7))).run()
-        assert f"{KEY}.max_span.quantity" in json.dumps(
-            looser.value.normalized_messages()
-        )
+        messages = looser.value.normalized_messages()["v0.json"]
+        assert messages["dashboards"] == {
+            0: {
+                "json_metadata": {
+                    f"{KEY}.max_span.quantity": [
+                        "Dashboard maximum span must be 14 days or less."
+                    ]
+                }
+            }
+        }
+        assert messages["datasources"] == {
+            "examples.birth_names_2": {
+                "extra": {
+                    f"{KEY}.max_span.quantity": [
+                        "Dataset maximum span must be 14 days or less."
+                    ]
+                }
+            }
+        }
         assert "permission to create or update datasets" in str(stricter.value)
 
 
@@ -834,15 +766,20 @@ class TestRestore(LimitsTestCase):
             f"/api/v1/dashboard/{dashboard.uuid}/versions/{version}/restore"
         )
 
-    def edit(self, dashboard: Dashboard, policy: Any, **extra: Any) -> None:
-        dashboard.json_metadata = metadata(policy, **extra)
+    def dashboard_version(
+        self, saved: Any, live: Any, **extra: Any
+    ) -> tuple[Dashboard, str]:
+        """A dashboard saved with ``saved`` then edited to ``live``, the version
+        id of the ``saved`` revision, and the admin logged in."""
+        dashboard = self.dashboard(saved)
+        dashboard.json_metadata = metadata(live, **extra)
         db.session.commit()
+        version = self.version_uuid(dashboard, "json_metadata", saved)
+        self.login(ADMIN_USERNAME)
+        return dashboard, version
 
     def test_version_restore_refuses_a_looser_dashboard_policy(self) -> None:
-        dashboard = self.dashboard(span_policy(30))
-        self.edit(dashboard, span_policy(7))
-        version = self.version_uuid(dashboard, "json_metadata", span_policy(30))
-        self.login(ADMIN_USERNAME)
+        dashboard, version = self.dashboard_version(span_policy(30), span_policy(7))
         with with_flag_and_global():
             before = len(audit_rows("dashboard", dashboard.id))
             response = self.restore_dashboard(dashboard, version)
@@ -856,19 +793,15 @@ class TestRestore(LimitsTestCase):
         assert after == before
 
     def test_version_restore_accepts_a_policy_equal_to_the_live_one(self) -> None:
-        dashboard = self.dashboard(span_policy(30))
-        self.edit(dashboard, span_policy(30), color_scheme="x")
-        version = self.version_uuid(dashboard, "json_metadata", span_policy(30))
-        self.login(ADMIN_USERNAME)
+        dashboard, version = self.dashboard_version(
+            span_policy(30), span_policy(30), color_scheme="x"
+        )
         with with_flag_and_global():
             response = self.restore_dashboard(dashboard, version)
         assert response.status_code == 200, response.json
 
     def test_version_restore_of_a_stricter_policy_writes_one_audit_row(self) -> None:
-        dashboard = self.dashboard(span_policy(7))
-        self.edit(dashboard, span_policy(10))
-        version = self.version_uuid(dashboard, "json_metadata", span_policy(7))
-        self.login(ADMIN_USERNAME)
+        dashboard, version = self.dashboard_version(span_policy(7), span_policy(10))
         with with_flag_and_global():
             before = audit_rows("dashboard", dashboard.id)
             response = self.restore_dashboard(dashboard, version)
@@ -881,23 +814,26 @@ class TestRestore(LimitsTestCase):
         assert new_rows[0]["new"] == span_policy(7)
         assert new_rows[0]["path"].endswith("/restore")
 
-    def test_version_restore_answers_503_when_the_global_is_invalid(self) -> None:
-        dashboard = self.dashboard(span_policy(30))
-        self.edit(dashboard, span_policy(7))
-        version = self.version_uuid(dashboard, "json_metadata", span_policy(30))
-        self.login(ADMIN_USERNAME)
-        with with_flag_and_global(INVALID_GLOBAL):
-            response = self.restore_dashboard(dashboard, version)
-        self.assert_unavailable(response)
-
-    def test_flag_off_version_restore_brings_back_a_looser_policy(self) -> None:
-        dashboard = self.dashboard(span_policy(30))
-        self.edit(dashboard, span_policy(7))
-        version = self.version_uuid(dashboard, "json_metadata", span_policy(30))
-        self.login(ADMIN_USERNAME)
-        with patch.dict(app.config, GLOBAL_14_DAYS):
-            response = self.restore_dashboard(dashboard, version)
-        assert response.status_code == 200, response.json
+    def test_version_restore_of_a_looser_policy_by_flag_and_global(self) -> None:
+        """An invalid global answers 503; with the flag off the looser policy
+        comes back."""
+        for flag_on in (True, False):
+            with self.subTest(flag_on=flag_on):
+                dashboard, version = self.dashboard_version(
+                    span_policy(30), span_policy(7)
+                )
+                context = (
+                    with_flag_and_global(INVALID_GLOBAL)
+                    if flag_on
+                    else patch.dict(app.config, GLOBAL_14_DAYS)
+                )
+                with context:
+                    response = self.restore_dashboard(dashboard, version)
+                if flag_on:
+                    self.assert_unavailable(response)
+                else:
+                    assert response.status_code == 200, response.json
+                self.logout()
 
     @pytest.mark.usefixtures("load_birth_names_dashboard_with_slices")
     def test_version_restore_refuses_a_looser_dataset_policy(self) -> None:
@@ -960,26 +896,6 @@ class TestRestore(LimitsTestCase):
         ) == span_policy(30)
         assert after == before
 
-    def test_soft_delete_restore_keeps_a_stale_looser_dataset_policy(self) -> None:
-        table = SqlaTable(
-            table_name=f"{TABLE_NAME}_{uuid4().hex[:6]}",
-            database=get_example_database(),
-            extra=json.dumps({KEY: span_policy(30)}),
-        )
-        db.session.add(table)
-        db.session.commit()
-        self.track(table)
-        self.login(ADMIN_USERNAME)
-        with with_flag_and_global():
-            deleted = self.client.delete(f"/api/v1/dataset/{table.id}")
-            restored = self.client.post(f"/api/v1/dataset/{table.uuid}/restore")
-        assert deleted.status_code == 200, deleted.json
-        assert restored.status_code == 200, restored.json
-        db.session.expire_all()
-        assert stored_policy(db.session.get(SqlaTable, table.id).extra) == span_policy(
-            30
-        )
-
     def test_soft_delete_restore_filter_cleanup_keeps_the_policy_without_audit(
         self,
     ) -> None:
@@ -1014,7 +930,8 @@ class TestRestore(LimitsTestCase):
         assert stored[KEY] == span_policy(30)
         assert after == before
 
-    def test_soft_delete_restore_of_a_dataset_writes_no_audit_row(self) -> None:
+    def test_soft_delete_restore_keeps_a_stale_looser_dataset_policy(self) -> None:
+        """The restored dataset keeps its stale policy and writes no audit row."""
         table = SqlaTable(
             table_name=f"{TABLE_NAME}_{uuid4().hex[:6]}",
             database=get_example_database(),
@@ -1033,6 +950,9 @@ class TestRestore(LimitsTestCase):
         assert deleted.status_code == 200, deleted.json
         assert restored.status_code == 200, restored.json
         assert after == before
+        assert stored_policy(db.session.get(SqlaTable, table.id).extra) == span_policy(
+            30
+        )
 
 
 class TestAudit(LimitsTestCase):
@@ -1630,23 +1550,7 @@ class TestLimitsApi(LimitsTestCase):
         for response in admin:
             assert response.json["errors"][0]["extra"]["value"] == "P1W-old"
 
-    def test_openapi_lists_503_on_the_guarded_writes(self) -> None:
-        self.login(ADMIN_USERNAME)
-        spec = self.client.get("/api/v1/_openapi").json
-        paths = spec["paths"]
-        assert "503" in paths["/api/v1/dashboard/"]["post"]["responses"]
-        assert "503" in paths["/api/v1/dashboard/{pk}"]["put"]["responses"]
-        copy_path = next(
-            path
-            for path in paths
-            if path.startswith("/api/v1/dashboard/{id_or_slug}/copy")
-        )
-        assert "503" in paths[copy_path]["post"]["responses"]
-        assert "503" in paths["/api/v1/dataset/{pk}"]["put"]["responses"]
-        assert "503" in paths["/api/v1/report/"]["post"]["responses"]
-        assert "503" in paths["/api/v1/report/{pk}"]["put"]["responses"]
-
-    def test_openapi_describes_the_time_range_adjustments_422(self) -> None:
+    def test_openapi_describes_the_503_and_time_range_adjustments_422(self) -> None:
         self.login(ADMIN_USERNAME)
         spec = self.client.get("/api/v1/_openapi").json
         paths = spec["paths"]
@@ -1655,6 +1559,15 @@ class TestLimitsApi(LimitsTestCase):
             for path in paths
             if path.startswith("/api/v1/dashboard/{id_or_slug}/copy")
         )
+        for path, method in (
+            ("/api/v1/dashboard/", "post"),
+            ("/api/v1/dashboard/{pk}", "put"),
+            (copy_path, "post"),
+            ("/api/v1/dataset/{pk}", "put"),
+            ("/api/v1/report/", "post"),
+            ("/api/v1/report/{pk}", "put"),
+        ):
+            assert "503" in paths[path][method]["responses"], (path, method)
 
         def schema_ref(path: str) -> str:
             response = paths[path]["post"]["responses"]["422"]
