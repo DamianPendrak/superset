@@ -478,21 +478,23 @@ def _time_range_limits_error(
     return None
 
 
-_EDITORS_FIELD = fields.List(SubjectReferenceField(), allow_none=True)
+_EDITORS_FIELD = fields.List(SubjectReferenceField())
 
 
-def _editor_references(editors: Any) -> list[SubjectReference] | None:
+def _editor_references(editors: Any) -> list[SubjectReference]:
     """
     Read the request's ``editors`` as the subject references the dataset PUT
     API takes. The GET payload lists editors as ``{"id", "label", "type"}``
     with the integer subject type, so such an entry is read as its subject ID.
 
-    :raises ValidationError: if an entry is not a subject reference
+    :raises ValidationError: if ``editors`` is not a list of subject references
     """
     if isinstance(editors, list):
         editors = [
             editor.get("id")
-            if isinstance(editor, dict) and isinstance(editor.get("type"), int)
+            if isinstance(editor, dict)
+            and "label" in editor
+            and type(editor.get("type")) is int
             else editor
             for editor in editors
         ]

@@ -26,6 +26,7 @@ from unittest.mock import ANY, call, MagicMock, patch
 
 import pytest
 from flask import Flask
+from marshmallow import ValidationError
 from pytest_mock import MockerFixture
 
 from superset.commands.dataset.exceptions import (
@@ -2697,3 +2698,40 @@ def test_legacy_save_survives_a_templated_key_already_stored(app: Flask) -> None
     assert echoed is None
     assert introduced is not None
     assert "Jinja" in introduced
+
+
+@pytest.mark.parametrize(
+    "editors, expected",
+    [
+        ([{"id": 7, "label": "Alpha", "type": 1}], [7]),
+        ([{"type": "user", "id": 3}], [{"type": "user", "id": 3}]),
+        ([5], [5]),
+        ([], []),
+    ],
+)
+def test_editor_references_reads_get_shape_typed_refs_and_ids(
+    editors: list[Any], expected: list[Any]
+) -> None:
+    from superset.views.datasource.views import _editor_references
+
+    assert _editor_references(editors) == expected
+
+
+@pytest.mark.parametrize(
+    "editors",
+    [
+        [{"id": 7, "label": "Alpha", "type": "1"}],
+        [{"id": 7, "type": True}],
+        [{"id": 7, "label": "Alpha", "type": True}],
+        [{"id": 7, "type": 1}],
+        [{"type": "user"}],
+        ["abc"],
+        "abc",
+        None,
+    ],
+)
+def test_editor_references_refuses_anything_else(editors: Any) -> None:
+    from superset.views.datasource.views import _editor_references
+
+    with pytest.raises(ValidationError):
+        _editor_references(editors)

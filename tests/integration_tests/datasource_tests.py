@@ -556,6 +556,20 @@ class TestDatasource(SupersetTestCase):
                 table, description="after", editors=[{"type": "user"}]
             ) == (422, "before", sorted([alpha.id, gamma.id]))
 
+    def test_save_bool_editor_type_stores_nothing(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            assert self._get_and_save(
+                table, description="after", editors=[{"id": alpha.id, "type": True}]
+            ) == (422, "before", sorted([alpha.id, gamma.id]))
+
+    def test_save_null_editors_stores_nothing(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            assert self._get_and_save(table, description="after", editors=None) == (
+                422,
+                "before",
+                sorted([alpha.id, gamma.id]),
+            )
+
     def test_save_failure_stores_nothing(self):
         with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
             update_from_object = SqlaTable.update_from_object
@@ -570,6 +584,7 @@ class TestDatasource(SupersetTestCase):
 
     def test_save_rejected_repoint_stores_nothing(self):
         with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            self.logout()
             self.login(ADMIN_USERNAME)
             fake_db = self.create_fake_db()
             database_id = table.database_id
