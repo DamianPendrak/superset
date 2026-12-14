@@ -37,6 +37,7 @@ from superset.constants import CacheRegion
 from superset.daos.exceptions import DatasourceNotFound, DatasourceTypeNotSupportedError
 from superset.exceptions import SupersetGenericDBErrorException
 from superset.models.core import Database
+from superset.subjects.utils import get_user_subject
 from superset.utils import json
 from superset.utils.core import backend, get_example_default_schema  # noqa: F401
 from superset.utils.database import (  # noqa: F401
@@ -45,7 +46,11 @@ from superset.utils.database import (  # noqa: F401
 )
 from tests.integration_tests.base_tests import db_insert_temp_object, SupersetTestCase
 from tests.integration_tests.conftest import with_feature_flags
-from tests.integration_tests.constants import ADMIN_USERNAME, GAMMA_USERNAME
+from tests.integration_tests.constants import (
+    ADMIN_USERNAME,
+    ALPHA_USERNAME,
+    GAMMA_USERNAME,
+)
 from tests.integration_tests.fixtures.birth_names_dashboard import (
     load_birth_names_dashboard_with_slices,  # noqa: F401
     load_birth_names_data,  # noqa: F401
@@ -466,6 +471,127 @@ class TestDatasource(SupersetTestCase):
         data = dict(data=json.dumps(datasource_post))  # noqa: C408
         resp = self.get_json_resp("/datasource/save/", data, raise_on_error=False)
         assert "Duplicate column name(s): <new column>" in resp["error"]
+
+    @contextmanager
+    def _dataset_edited_by_alpha_and_gamma(self):
+        alpha = get_user_subject(self.get_user(ALPHA_USERNAME).id)
+        gamma = get_user_subject(self.get_user(GAMMA_USERNAME).id)
+        table = SqlaTable(
+            table_name="editors_round_trip",
+            database=get_example_database(),
+            sql="select 1 as one",
+            description="before",
+            editors=[alpha, gamma],
+        )
+        with create_and_cleanup_table(table) as table:
+            self.login(ALPHA_USERNAME)
+            yield table, alpha, gamma
+
+    def _get_and_save(self, table, **changes):
+        datasource = self.get_json_resp(f"/datasource/get/table/{table.id}/")
+        datasource.update(changes)
+        resp = self.client.post(
+            "/datasource/save/", data={"data": json.dumps(datasource)}
+        )
+        db.session.expire_all()
+        stored = db.session.query(SqlaTable).filter_by(id=table.id).one()
+        return (
+            resp.status_code,
+            stored.description,
+            sorted(editor.id for editor in stored.editors),
+        )
+
+    def test_save_round_trip_keeps_editors(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            assert self._get_and_save(table, description="after") == (
+                200,
+                "after",
+                sorted([alpha.id, gamma.id]),
+            )
+
+    def test_save_without_editors_keeps_editors(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            datasource = self.get_json_resp(f"/datasource/get/table/{table.id}/")
+            del datasource["editors"]
+            datasource["description"] = "after"
+            resp = self.client.post(
+                "/datasource/save/", data={"data": json.dumps(datasource)}
+            )
+            db.session.expire_all()
+            assert resp.status_code == 200
+            assert table.description == "after"
+            assert sorted(e.id for e in table.editors) == sorted([alpha.id, gamma.id])
+
+    def test_save_accepts_editors_as_subject_references(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            assert self._get_and_save(
+                table,
+                description="after",
+                editors=[alpha.id, {"type": "user", "id": gamma.user_id}],
+            ) == (200, "after", sorted([alpha.id, gamma.id]))
+
+    def test_save_can_remove_an_editor(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, _):
+            assert self._get_and_save(
+                table, description="after", editors=[alpha.id]
+            ) == (200, "after", [alpha.id])
+
+    def test_save_empty_editors_keeps_the_caller(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, _):
+            assert self._get_and_save(table, description="after", editors=[]) == (
+                200,
+                "after",
+                [alpha.id],
+            )
+
+    def test_save_unknown_editor_stores_nothing(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            assert self._get_and_save(
+                table, description="after", editors=[alpha.id, 999999]
+            ) == (422, "before", sorted([alpha.id, gamma.id]))
+
+    def test_save_malformed_editor_stores_nothing(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            assert self._get_and_save(
+                table, description="after", editors=[{"type": "user"}]
+            ) == (422, "before", sorted([alpha.id, gamma.id]))
+
+    def test_save_failure_stores_nothing(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            update_from_object = SqlaTable.update_from_object
+
+            def update_then_fail(datasource, obj):
+                update_from_object(datasource, obj)
+                raise RuntimeError("boom")
+
+            with mock.patch.object(SqlaTable, "update_from_object", update_then_fail):
+                result = self._get_and_save(table, description="after")
+            assert result == (500, "before", sorted([alpha.id, gamma.id]))
+
+    def test_save_rejected_repoint_stores_nothing(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            self.login(ADMIN_USERNAME)
+            fake_db = self.create_fake_db()
+            database_id = table.database_id
+            try:
+                datasource = self.get_json_resp(f"/datasource/get/table/{table.id}/")
+                datasource["database"]["id"] = fake_db.id
+                datasource["description"] = "after"
+                datasource["columns"].extend(
+                    [
+                        {"column_name": "dup", "id": "a"},
+                        {"column_name": "dup", "id": "b"},
+                    ]
+                )
+                resp = self.client.post(
+                    "/datasource/save/", data={"data": json.dumps(datasource)}
+                )
+                db.session.expire_all()
+                assert resp.status_code == 409
+                assert table.database_id == database_id
+                assert table.description == "before"
+            finally:
+                self.delete_fake_db()
 
     def test_get_datasource(self):
         admin_user = self.get_user("admin")

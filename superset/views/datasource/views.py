@@ -14,16 +14,17 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import functools
 import logging
 from collections import Counter
-from typing import Any, cast
+from typing import Any, Callable, cast
 
-from flask import redirect, request, url_for
+from flask import redirect, request, Response, url_for
 from flask_appbuilder import expose, permission_name
 from flask_appbuilder.api import rison as parse_rison
 from flask_appbuilder.security.decorators import has_access, has_access_api
 from flask_babel import _
-from marshmallow import ValidationError
+from marshmallow import fields, ValidationError
 from sqlalchemy.exc import NoResultFound, NoSuchTableError
 
 from superset import db, event_logger, is_feature_enabled, security_manager
@@ -33,6 +34,7 @@ from superset.commands.dataset.exceptions import (
     get_template_render_error_msg,
     TEMPLATE_RENDER_ERRORS,
 )
+from superset.commands.utils import compute_subject_list
 from superset.connectors.sqla.models import SqlaTable
 from superset.connectors.sqla.partition_mapping import (
     drop_unmapped_value_transforms,
@@ -53,6 +55,8 @@ from superset.models.helpers import (
     template_params_for_access_check,
 )
 from superset.sql.parse import Table
+from superset.subjects.schemas import SubjectReferenceField
+from superset.subjects.types import SubjectReference
 from superset.superset_typing import FlaskResponse
 from superset.time_range_limits.policy import (
     policy_errors,
@@ -474,6 +478,76 @@ def _time_range_limits_error(
     return None
 
 
+_EDITORS_FIELD = fields.List(SubjectReferenceField(), allow_none=True)
+
+
+def _editor_references(editors: Any) -> list[SubjectReference] | None:
+    """
+    Read the request's ``editors`` as the subject references the dataset PUT
+    API takes. The GET payload lists editors as ``{"id", "label", "type"}``
+    with the integer subject type, so such an entry is read as its subject ID.
+
+    :raises ValidationError: if an entry is not a subject reference
+    """
+    if isinstance(editors, list):
+        editors = [
+            editor.get("id")
+            if isinstance(editor, dict) and isinstance(editor.get("type"), int)
+            else editor
+            for editor in editors
+        ]
+    return _EDITORS_FIELD.deserialize(editors)
+
+
+def _resolve_editors(
+    orm_datasource: Any, datasource_dict: dict[str, Any]
+) -> FlaskResponse | None:
+    """
+    Replace the request's ``editors`` with the subjects they name, the way the
+    dataset PUT API resolves them, so a save never assigns raw request values
+    to the relationship. A request without ``editors`` keeps the stored ones.
+
+    :returns: an error response if ``editors`` is invalid, else ``None``
+    """
+    if "editors" not in datasource_dict:
+        return None
+    try:
+        datasource_dict["editors"] = compute_subject_list(
+            orm_datasource.editors,
+            _editor_references(datasource_dict["editors"]),
+            ensure_no_lockout=True,
+            field_name="editors",
+        )
+    except ValidationError:
+        return json_error_response(_("The `editors` field is invalid."), status=422)
+    return None
+
+
+def _store_only_on_success(
+    func: Callable[..., FlaskResponse],
+) -> Callable[..., FlaskResponse]:
+    """
+    Discard the request's changes to the session unless the save succeeds.
+
+    ``save`` edits the dataset in place before all of its checks have run, and
+    the event logger commits the session after the response is built, so a
+    refused or failed save would otherwise still be stored.
+    """
+
+    @functools.wraps(func)
+    def wrapped(*args: Any, **kwargs: Any) -> FlaskResponse:
+        try:
+            response = func(*args, **kwargs)
+        except Exception:
+            db.session.rollback()  # pylint: disable=consider-using-transaction
+            raise
+        if not isinstance(response, Response) or response.status_code >= 400:
+            db.session.rollback()  # pylint: disable=consider-using-transaction
+        return response
+
+    return wrapped
+
+
 class Datasource(BaseSupersetView):
     """Datasource-related views"""
 
@@ -486,6 +560,7 @@ class Datasource(BaseSupersetView):
     @api
     @handle_api_exception
     @deprecated(new_target="/api/v1/dataset/<int:pk>")
+    @_store_only_on_success
     def save(self) -> FlaskResponse:  # noqa: C901
         data = request.form.get("data")
         if not isinstance(data, str):
@@ -623,6 +698,9 @@ class Datasource(BaseSupersetView):
         if limits_error := _time_range_limits_error(orm_datasource, datasource_dict):
             status, messages = limits_error
             return self.json_response({"message": messages}, status=status)
+
+        if error := _resolve_editors(orm_datasource, datasource_dict):
+            return error
 
         orm_datasource.update_from_object(datasource_dict)
         data = orm_datasource.data
