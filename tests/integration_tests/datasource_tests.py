@@ -44,6 +44,7 @@ from superset.utils.database import (  # noqa: F401
     get_example_database,
     get_main_database,
 )
+from tests.fixtures.time_range_policy import days_policy
 from tests.integration_tests.base_tests import db_insert_temp_object, SupersetTestCase
 from tests.integration_tests.conftest import with_feature_flags
 from tests.integration_tests.constants import (
@@ -605,6 +606,53 @@ class TestDatasource(SupersetTestCase):
                 assert resp.status_code == 409
                 assert table.database_id == database_id
                 assert table.description == "before"
+            finally:
+                self.delete_fake_db()
+
+    @with_feature_flags(TIME_RANGE_LIMITS=True)
+    def test_save_stores_time_range_limits_and_keeps_editors(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            extra = json.dumps({"time_range_limits": days_policy(span=300)})
+            assert self._get_and_save(table, extra=extra) == (
+                200,
+                "before",
+                sorted([alpha.id, gamma.id]),
+            )
+            assert table.extra == extra
+
+    @with_feature_flags(TIME_RANGE_LIMITS=True)
+    def test_save_failure_stores_no_time_range_limits(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            extra = json.dumps({"time_range_limits": days_policy(span=300)})
+            assert self._get_and_save(
+                table, extra=extra, editors=[alpha.id, 999999]
+            ) == (422, "before", sorted([alpha.id, gamma.id]))
+            assert table.extra is None
+
+    @with_feature_flags(TIME_RANGE_LIMITS=True)
+    def test_save_refused_time_range_limits_stores_nothing(self):
+        with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
+            self.logout()
+            self.login(ADMIN_USERNAME)
+            fake_db = self.create_fake_db()
+            database_id = table.database_id
+            database = {"id": fake_db.id}
+            looser = days_policy(span=400)
+            malformed = {"schema_version": 1}
+            try:
+                with mock.patch.dict(
+                    current_app.config,
+                    {"TIME_RANGE_LIMITS_GLOBAL": days_policy(span=365)},
+                ):
+                    for policy, status in ((looser, 422), (malformed, 400)):
+                        assert self._get_and_save(
+                            table,
+                            description="after",
+                            database=database,
+                            extra=json.dumps({"time_range_limits": policy}),
+                        ) == (status, "before", sorted([alpha.id, gamma.id]))
+                        assert table.extra is None
+                        assert table.database_id == database_id
             finally:
                 self.delete_fake_db()
 
