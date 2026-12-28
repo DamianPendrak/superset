@@ -16461,6 +16461,9 @@ msgstr ""
 msgid "The `%(operation)s` post-processing operation references a column or level that is not in the query result: %(name)s"
 msgstr ""
 
+msgid "The `editors` field is invalid."
+msgstr ""
+
 msgid "The affected charts or dashboards changed. Review the updated impact and type DELETE again to continue."
 msgstr ""
 
