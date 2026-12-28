@@ -624,9 +624,15 @@ class TestDatasource(SupersetTestCase):
     def test_save_failure_stores_no_time_range_limits(self):
         with self._dataset_edited_by_alpha_and_gamma() as (table, alpha, gamma):
             extra = json.dumps({"time_range_limits": days_policy(span=300)})
-            assert self._get_and_save(
-                table, extra=extra, editors=[alpha.id, 999999]
-            ) == (422, "before", sorted([alpha.id, gamma.id]))
+            update_from_object = SqlaTable.update_from_object
+
+            def update_then_fail(datasource, obj):
+                update_from_object(datasource, obj)
+                raise RuntimeError("boom")
+
+            with mock.patch.object(SqlaTable, "update_from_object", update_then_fail):
+                result = self._get_and_save(table, extra=extra)
+            assert result == (500, "before", sorted([alpha.id, gamma.id]))
             assert table.extra is None
 
     @with_feature_flags(TIME_RANGE_LIMITS=True)
